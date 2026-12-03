@@ -6,7 +6,7 @@ final class CollectionsViewController: UIViewController {
         view.backgroundColor = ThemeColors.background
         title = "Collections"
         navigationController?.navigationBar.prefersLargeTitles = true
-        navigationItem.largeTitleDisplayMode = .always
+        navigationItem.largeTitleDisplayMode = .inline
 
         let iconConfig = UIImage.SymbolConfiguration(pointSize: 40, weight: .regular)
         let iconView = UIImageView(image: UIImage(systemName: "square.grid.2x2", withConfiguration: iconConfig))

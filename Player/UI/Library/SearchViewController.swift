@@ -46,6 +46,7 @@ final class SearchViewController: UIViewController {
         view.backgroundColor = ThemeColors.background
         title = "Search"
         navigationController?.navigationBar.prefersLargeTitles = true
+        navigationItem.largeTitleDisplayMode = .inline
 
         setupCollectionView()
         setupNoResultsLabel()

@@ -38,7 +38,7 @@ final class LibraryViewController: UIViewController {
         view.backgroundColor = ThemeColors.background
         title = "Library"
         navigationController?.navigationBar.prefersLargeTitles = true
-        navigationItem.largeTitleDisplayMode = .always
+        navigationItem.largeTitleDisplayMode = .inline
 
         setupNavigationBar()
         setupCollectionView()
