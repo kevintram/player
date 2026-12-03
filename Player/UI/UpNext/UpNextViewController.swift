@@ -191,7 +191,7 @@ final class UpNextViewController: UIViewController {
     private func configureDataSource() {
         let cellRegistration = UICollectionView.CellRegistration<UpNextCell, UUID> { [weak self] cell, _, entryID in
             guard let self,
-                  let entry = self.environment.queueStore.entries.first(where: { $0.entryID == entryID }) else {
+                  let entry = self.environment.queueStore.entry(withID: entryID) else {
                 return
             }
             cell.configure(with: entry.item, loader: self.environment.artworkLoader)
@@ -252,7 +252,7 @@ extension UpNextViewController: UICollectionViewDelegate {
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
         guard let entryID = dataSource.itemIdentifier(for: indexPath),
-              let entry = environment.queueStore.entries.first(where: { $0.entryID == entryID }) else {
+              let entry = environment.queueStore.entry(withID: entryID) else {
             return
         }
         onSelectEntry?(entry)

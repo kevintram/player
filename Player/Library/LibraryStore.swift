@@ -125,6 +125,14 @@ final class LibraryStore {
     var onItemDeleted: (@MainActor (UUID) -> Void)?
     var beforeReload: (@MainActor () async -> Void)?
 
+    @ObservationIgnored private var indexByID: [UUID: Int] = [:]
+    @ObservationIgnored private var cachedAudioItems: [MediaItemRecord]?
+    @ObservationIgnored private var cachedVideoItems: [MediaItemRecord]?
+    @ObservationIgnored private var cachedReadyItems: [MediaItemRecord]?
+    @ObservationIgnored private var cachedRecentlyPlayed: [MediaItemRecord]?
+    @ObservationIgnored private var cachedSearchEntries: [(item: MediaItemRecord, normalizedTitle: String)]?
+    @ObservationIgnored private var cachedSearchLocaleID: String?
+
     private struct PlaybackPatch {
         var position: Double?
         var isPlayed: Bool?
@@ -178,45 +186,102 @@ final class LibraryStore {
         }
     }
 
+    private func replaceItems(_ newItems: [MediaItemRecord]) {
+        var map: [UUID: Int] = [:]
+        map.reserveCapacity(newItems.count)
+        for (idx, item) in newItems.enumerated() {
+            map[item.id] = idx
+        }
+        indexByID = map
+        invalidateDerivedCaches()
+        items = newItems
+    }
+
+    private func invalidateDerivedCaches() {
+        cachedAudioItems = nil
+        cachedVideoItems = nil
+        cachedReadyItems = nil
+        cachedRecentlyPlayed = nil
+        cachedSearchEntries = nil
+    }
+
     var filteredItems: [MediaItemRecord] {
+        // Read `items` and `filter` explicitly so @Observable tracks both dependencies.
+        let allItems = items
         switch filter {
         case .all:
-            return items
+            return allItems
         case .audio:
-            return items.filter { !$0.isVideo }
+            if let cached = cachedAudioItems { return cached }
+            let filtered = allItems.filter { !$0.isVideo }
+            cachedAudioItems = filtered
+            return filtered
         case .video:
-            return items.filter { $0.isVideo }
+            if let cached = cachedVideoItems { return cached }
+            let filtered = allItems.filter { $0.isVideo }
+            cachedVideoItems = filtered
+            return filtered
         }
     }
 
     func item(withID id: UUID) -> MediaItemRecord? {
-        items.first { $0.id == id }
+        let allItems = items
+        guard let index = indexByID[id], allItems.indices.contains(index) else { return nil }
+        let candidate = allItems[index]
+        guard candidate.id == id else { return nil }
+        return candidate
     }
 
     func recentlyPlayed(limit: Int = 3) -> [MediaItemRecord] {
         guard limit > 0 else { return [] }
-        return items
-            .filter { $0.importState == .ready && $0.lastPlayedAt != nil }
-            .sorted { lhs, rhs in
-                let lhsDate = lhs.lastPlayedAt ?? .distantPast
-                let rhsDate = rhs.lastPlayedAt ?? .distantPast
-                if lhsDate != rhsDate { return lhsDate > rhsDate }
-                return lhs.dateAdded > rhs.dateAdded
-            }
-            .prefix(limit)
-            .map { $0 }
+        let allItems = items
+        let sorted: [MediaItemRecord]
+        if let cached = cachedRecentlyPlayed {
+            sorted = cached
+        } else {
+            let computed = allItems
+                .filter { $0.importState == .ready && $0.lastPlayedAt != nil }
+                .sorted { lhs, rhs in
+                    let lhsDate = lhs.lastPlayedAt ?? .distantPast
+                    let rhsDate = rhs.lastPlayedAt ?? .distantPast
+                    if lhsDate != rhsDate { return lhsDate > rhsDate }
+                    return lhs.dateAdded > rhs.dateAdded
+                }
+            cachedRecentlyPlayed = computed
+            sorted = computed
+        }
+        return Array(sorted.prefix(limit))
     }
 
     func items(matching query: String) -> [MediaItemRecord] {
         PerformanceSignposts.measure(PerformanceSignposts.searchQuery) {
+            let allItems = items
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
-                return items.filter { $0.importState == .ready }
+                if let cached = cachedReadyItems { return cached }
+                let computed = allItems.filter { $0.importState == .ready }
+                cachedReadyItems = computed
+                return computed
             }
-            let normalizedQuery = Self.normalizeForSearch(trimmed)
-            return items.filter { item in
-                guard item.importState == .ready else { return false }
-                return Self.normalizeForSearch(item.title).contains(normalizedQuery)
+
+            let locale = Locale.current
+            let localeID = locale.identifier
+            let entries: [(item: MediaItemRecord, normalizedTitle: String)]
+            if let cached = cachedSearchEntries, cachedSearchLocaleID == localeID {
+                entries = cached
+            } else {
+                let computed: [(item: MediaItemRecord, normalizedTitle: String)] = allItems.compactMap { item in
+                    guard item.importState == .ready else { return nil }
+                    return (item, Self.normalizeForSearch(item.title, locale: locale))
+                }
+                cachedSearchEntries = computed
+                cachedSearchLocaleID = localeID
+                entries = computed
+            }
+
+            let normalizedQuery = Self.normalizeForSearch(trimmed, locale: locale)
+            return entries.compactMap { entry in
+                entry.normalizedTitle.range(of: normalizedQuery, options: .literal) != nil ? entry.item : nil
             }
         }
     }
@@ -274,7 +339,7 @@ final class LibraryStore {
             }
 
             if items != records {
-                items = records
+                replaceItems(records)
             }
             if !hasCompletedInitialLoad {
                 hasCompletedInitialLoad = true
@@ -332,7 +397,9 @@ final class LibraryStore {
 
         highlightedIDs.remove(id)
         highlightTasks.removeValue(forKey: id)?.cancel()
-        items.removeAll { $0.id == id }
+        var remaining = items
+        remaining.removeAll { $0.id == id }
+        replaceItems(remaining)
     }
 
     func applyPlaybackPatch(
@@ -347,7 +414,7 @@ final class LibraryStore {
             patch.merge(position: safePosition, isPlayed: isPlayed, lastPlayedAt: lastPlayedAt)
             patchesDuringReload[id] = patch
         }
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = indexByID[id], items.indices.contains(index), items[index].id == id else { return }
         let existing = items[index]
         let updated = existing.with(
             position: safePosition,
@@ -355,6 +422,7 @@ final class LibraryStore {
             lastPlayedAt: lastPlayedAt
         )
         guard updated != existing else { return }
+        invalidateDerivedCaches()
         items[index] = updated
     }
 
@@ -367,7 +435,7 @@ final class LibraryStore {
         applyPlaybackPatch(id: id, position: 0, isPlayed: isPlayed)
     }
 
-    private static func normalizeForSearch(_ text: String) -> String {
-        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    private static func normalizeForSearch(_ text: String, locale: Locale = .current) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
     }
 }

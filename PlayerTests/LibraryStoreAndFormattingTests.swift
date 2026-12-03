@@ -337,4 +337,77 @@ struct LibraryStoreAndFormattingTests {
         #expect(shadowPath.boundingBox == vc.artworkShadowContainer.bounds)
         #expect(abs(vc.artworkShadowContainer.bounds.width - vc.artworkShadowContainer.bounds.height) < 1)
     }
+
+    @Test
+    func storeIndexesAndCachesStayConsistentAcrossPatchesDeletesAndQueueOps() async throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let fileStore = FakeFileStore()
+        let dataActor = LibraryDataActor(modelContainer: container)
+        let store = LibraryStore(dataActor: dataActor, fileStore: fileStore, artworkLoader: ArtworkLoader(fileStore: fileStore))
+        let queueStore = QueueStore(dataActor: dataActor)
+
+        let id1 = UUID()
+        let id2 = UUID()
+        let id3 = UUID()
+        let now = Date(timeIntervalSince1970: 5_000)
+
+        for (idx, (id, title, isVideo)) in [(id1, "Café Alpha", false), (id2, "Video Beta", true), (id3, "Audio Gamma", false)].enumerated() {
+            fileStore.seedDocumentFile(relativePath: "f\(idx).mp3", fingerprint: "fp-c-\(idx)")
+            try await dataActor.insertReadyItem(
+                id: id,
+                relativePath: "f\(idx).mp3",
+                fingerprint: "fp-c-\(idx)",
+                title: title,
+                format: isVideo ? "MP4" : "MP3",
+                isVideo: isVideo,
+                duration: 300,
+                artworkFile: nil,
+                dateAdded: now.addingTimeInterval(Double(idx * 10))
+            )
+        }
+
+        await store.reload()
+        // Warm all derived caches first.
+        store.filter = .audio
+        #expect(store.filteredItems.count == 2)
+        store.filter = .video
+        #expect(store.filteredItems.count == 1)
+        #expect(store.items(matching: "cafe").map(\.id) == [id1])
+        #expect(store.recentlyPlayed(limit: 1).isEmpty)
+
+        // Playback patch invalidates derived caches while keeping O(1) lookup exact.
+        store.applyPlaybackPatch(id: id1, position: 95, isPlayed: false, lastPlayedAt: now.addingTimeInterval(100))
+        store.applyPlaybackPatch(id: id3, position: 20, isPlayed: false, lastPlayedAt: now.addingTimeInterval(200))
+        #expect(store.recentlyPlayed(limit: 1).map(\.id) == [id3])
+        #expect(store.recentlyPlayed(limit: 3).map(\.id) == [id3, id1])
+        #expect(store.items(matching: "cafe").first?.position == 95)
+        store.filter = .audio
+        #expect(store.filteredItems.first(where: { $0.id == id1 })?.position == 95)
+
+        // Delete earliest item in sorted array (id3, newest dateAdded) and verify shifted indices stay accurate.
+        await store.deleteItem(id: id3)
+        #expect(store.item(withID: id3) == nil)
+        #expect(store.item(withID: id2)?.title == "Video Beta")
+        #expect(store.item(withID: id1)?.title == "Café Alpha")
+
+        // QueueStore O(1) entry(withID:) stays accurate across playNext, move, patch, remove, and clear.
+        await queueStore.playLast(itemID: id1)
+        await queueStore.playNext(itemID: id2)
+        let entry2ID = try #require(queueStore.entries.first?.entryID)
+        let entry1ID = try #require(queueStore.entries.last?.entryID)
+        #expect(queueStore.entry(withID: entry2ID)?.item.id == id2)
+        #expect(queueStore.entry(withID: entry1ID)?.item.id == id1)
+
+        await queueStore.move(from: 1, to: 0)
+        #expect(queueStore.entry(withID: entry1ID)?.sortIndex == 0)
+        queueStore.applyPlaybackPatch(id: id1, position: 120)
+        #expect(queueStore.entry(withID: entry1ID)?.item.position == 120)
+
+        await queueStore.remove(entryID: entry2ID)
+        #expect(queueStore.entry(withID: entry2ID) == nil)
+        #expect(queueStore.entry(withID: entry1ID)?.item.id == id1)
+
+        await queueStore.clear()
+        #expect(queueStore.entry(withID: entry1ID) == nil)
+    }
 }

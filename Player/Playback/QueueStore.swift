@@ -12,8 +12,32 @@ struct QueueItemRecord: Identifiable, Hashable, Sendable {
 @MainActor
 @Observable
 final class QueueStore {
-    private(set) var entries: [QueueItemRecord] = []
+    private(set) var entries: [QueueItemRecord] = [] {
+        didSet {
+            rebuildIndex()
+        }
+    }
     var beforeReload: (@MainActor () async -> Void)?
+
+    @ObservationIgnored private var entryIndexByID: [UUID: Int] = [:]
+
+    private func rebuildIndex() {
+        let current = entries
+        var map: [UUID: Int] = [:]
+        map.reserveCapacity(current.count)
+        for (idx, entry) in current.enumerated() {
+            map[entry.entryID] = idx
+        }
+        entryIndexByID = map
+    }
+
+    func entry(withID entryID: UUID) -> QueueItemRecord? {
+        let all = entries
+        guard let idx = entryIndexByID[entryID], all.indices.contains(idx) else { return nil }
+        let candidate = all[idx]
+        guard candidate.entryID == entryID else { return nil }
+        return candidate
+    }
 
     private struct PlaybackPatch {
         var position: Double?
