@@ -91,6 +91,7 @@ final class SearchViewController: UIViewController {
         collectionView.backgroundColor = ThemeColors.background
         collectionView.keyboardDismissMode = .onDrag
         collectionView.delegate = self
+        collectionView.prefetchDataSource = self
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(collectionView)
 
@@ -348,6 +349,52 @@ extension SearchViewController: UICollectionViewDelegate {
     }
 }
 
+extension SearchViewController: UICollectionViewDataSourcePrefetching {
+    func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+        guard let dataSource else { return }
+        var thumbs: [String] = []
+        var large: [String] = []
+        for indexPath in indexPaths {
+            guard let itemID = dataSource.itemIdentifier(for: indexPath),
+                  let artwork = environment.libraryStore.item(withID: itemID.mediaID)?.artworkFile else {
+                continue
+            }
+            switch itemID {
+            case .recent: large.append(artwork)
+            case .result: thumbs.append(artwork)
+            }
+        }
+        if !thumbs.isEmpty {
+            environment.artworkLoader.prefetch(filenames: thumbs, bucket: .thumbnail)
+        }
+        if !large.isEmpty {
+            environment.artworkLoader.prefetch(filenames: large, bucket: .large)
+        }
+    }
+
+    func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
+        guard let dataSource else { return }
+        var thumbs: [String] = []
+        var large: [String] = []
+        for indexPath in indexPaths {
+            guard let itemID = dataSource.itemIdentifier(for: indexPath),
+                  let artwork = environment.libraryStore.item(withID: itemID.mediaID)?.artworkFile else {
+                continue
+            }
+            switch itemID {
+            case .recent: large.append(artwork)
+            case .result: thumbs.append(artwork)
+            }
+        }
+        if !thumbs.isEmpty {
+            environment.artworkLoader.cancelPrefetch(filenames: thumbs, bucket: .thumbnail)
+        }
+        if !large.isEmpty {
+            environment.artworkLoader.cancelPrefetch(filenames: large, bucket: .large)
+        }
+    }
+}
+
 private final class RecentlyPlayedHeaderView: UICollectionReusableView {
     private let titleLabel = UILabel()
 
@@ -434,6 +481,7 @@ private final class RecentTileCell: UICollectionViewCell {
             artworkFile: item.artworkFile,
             isVideo: item.isVideo,
             showsVideoBadge: false,
+            bucket: .large,
             loader: loader
         )
         titleLabel.text = item.title

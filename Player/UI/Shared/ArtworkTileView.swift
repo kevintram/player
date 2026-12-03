@@ -7,6 +7,7 @@ final class ArtworkTileView: UIView {
     private let videoBadgeIcon = UIImageView()
 
     private var currentArtworkFile: String?
+    private var currentBucket: ArtworkLoader.SizeBucket = .thumbnail
     private var loadTask: Task<Void, Never>?
     private var lastWaveformLargeState = false
 
@@ -99,11 +100,12 @@ final class ArtworkTileView: UIView {
         artworkFile: String?,
         isVideo: Bool,
         showsVideoBadge: Bool = true,
+        bucket: ArtworkLoader.SizeBucket = .thumbnail,
         loader: ArtworkLoader
     ) {
         videoBadgeContainer.isHidden = !(isVideo && showsVideoBadge)
 
-        if currentArtworkFile == artworkFile {
+        if currentArtworkFile == artworkFile && currentBucket == bucket {
             if artworkFile == nil || imageView.image != nil {
                 return
             }
@@ -114,6 +116,7 @@ final class ArtworkTileView: UIView {
 
         loadTask?.cancel()
         currentArtworkFile = artworkFile
+        currentBucket = bucket
 
         guard let artworkFile, !loader.isKnownMissing(filename: artworkFile) else {
             imageView.image = nil
@@ -122,7 +125,7 @@ final class ArtworkTileView: UIView {
             return
         }
 
-        if let cached = loader.cachedImage(for: artworkFile) {
+        if let cached = loader.cachedImage(for: artworkFile, bucket: bucket) {
             imageView.image = cached
             imageView.isHidden = false
             waveformImageView.isHidden = true
@@ -134,8 +137,11 @@ final class ArtworkTileView: UIView {
         waveformImageView.isHidden = false
 
         loadTask = Task { @MainActor [weak self] in
-            let image = await loader.loadImage(for: artworkFile)
-            guard !Task.isCancelled, let self, self.currentArtworkFile == artworkFile else { return }
+            let image = await loader.loadImage(for: artworkFile, bucket: bucket)
+            guard !Task.isCancelled,
+                  let self,
+                  self.currentArtworkFile == artworkFile,
+                  self.currentBucket == bucket else { return }
             if let image {
                 self.imageView.image = image
                 self.imageView.isHidden = false
@@ -148,6 +154,7 @@ final class ArtworkTileView: UIView {
         loadTask?.cancel()
         loadTask = nil
         currentArtworkFile = nil
+        currentBucket = .thumbnail
         imageView.image = nil
         imageView.isHidden = true
         waveformImageView.isHidden = false

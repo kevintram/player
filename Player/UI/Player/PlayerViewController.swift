@@ -669,6 +669,7 @@ final class PlayerViewController: UIViewController {
                 artworkFile: artworkFile,
                 isVideo: false,
                 showsVideoBadge: false,
+                bucket: .large,
                 loader: environment.artworkLoader
             )
         }
@@ -721,10 +722,12 @@ final class PlayerViewController: UIViewController {
         glowLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let sourceImage: UIImage?
-            if let cached = self.environment.artworkLoader.cachedImage(for: artworkFile) {
-                sourceImage = cached
+            if let cachedThumb = self.environment.artworkLoader.cachedImage(for: artworkFile, bucket: .thumbnail) {
+                sourceImage = cachedThumb
+            } else if let cachedLarge = self.environment.artworkLoader.cachedImage(for: artworkFile, bucket: .large) {
+                sourceImage = cachedLarge
             } else {
-                sourceImage = await self.environment.artworkLoader.loadImage(for: artworkFile)
+                sourceImage = await self.environment.artworkLoader.loadImage(for: artworkFile, bucket: .thumbnail)
             }
             guard !Task.isCancelled, self.currentGlowArtworkFile == artworkFile else { return }
             guard let sourceImage else {

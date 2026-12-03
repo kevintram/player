@@ -158,6 +158,7 @@ final class UpNextViewController: UIViewController {
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = .clear
         collectionView.delegate = self
+        collectionView.prefetchDataSource = self
         collectionView.dragInteractionEnabled = true
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(collectionView)
@@ -256,6 +257,26 @@ extension UpNextViewController: UICollectionViewDelegate {
             return
         }
         onSelectEntry?(entry)
+    }
+}
+
+extension UpNextViewController: UICollectionViewDataSourcePrefetching {
+    func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+        guard let dataSource else { return }
+        let filenames = indexPaths.compactMap { indexPath -> String? in
+            guard let entryID = dataSource.itemIdentifier(for: indexPath) else { return nil }
+            return environment.queueStore.entry(withID: entryID)?.item.artworkFile
+        }
+        environment.artworkLoader.prefetch(filenames: filenames, bucket: .thumbnail)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
+        guard let dataSource else { return }
+        let filenames = indexPaths.compactMap { indexPath -> String? in
+            guard let entryID = dataSource.itemIdentifier(for: indexPath) else { return nil }
+            return environment.queueStore.entry(withID: entryID)?.item.artworkFile
+        }
+        environment.artworkLoader.cancelPrefetch(filenames: filenames, bucket: .thumbnail)
     }
 }
 

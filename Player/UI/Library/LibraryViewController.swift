@@ -128,6 +128,7 @@ final class LibraryViewController: UIViewController {
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = ThemeColors.background
         collectionView.delegate = self
+        collectionView.prefetchDataSource = self
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(collectionView)
 
@@ -349,5 +350,25 @@ extension LibraryViewController: UICollectionViewDelegate {
             actions.append(deleteAction)
             return UIMenu(children: actions)
         }
+    }
+}
+
+extension LibraryViewController: UICollectionViewDataSourcePrefetching {
+    func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+        guard let dataSource else { return }
+        let filenames = indexPaths.compactMap { indexPath -> String? in
+            guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
+            return environment.libraryStore.item(withID: id)?.artworkFile
+        }
+        environment.artworkLoader.prefetch(filenames: filenames, bucket: .thumbnail)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
+        guard let dataSource else { return }
+        let filenames = indexPaths.compactMap { indexPath -> String? in
+            guard let id = dataSource.itemIdentifier(for: indexPath) else { return nil }
+            return environment.libraryStore.item(withID: id)?.artworkFile
+        }
+        environment.artworkLoader.cancelPrefetch(filenames: filenames, bucket: .thumbnail)
     }
 }

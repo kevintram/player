@@ -410,4 +410,67 @@ struct LibraryStoreAndFormattingTests {
         await queueStore.clear()
         #expect(queueStore.entry(withID: entry1ID) == nil)
     }
+
+    @Test
+    func artworkLoaderDownsamplesByBucketAndEvictsAllBuckets() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("player-art-bucket-\(UUID().uuidString)", isDirectory: true)
+        let docs = tempRoot.appendingPathComponent("Documents", isDirectory: true)
+        let art = tempRoot.appendingPathComponent("Artwork", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: art, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fileStore = try LocalFileStore(documentsURL: docs, artworkDirectoryURL: art, incomingDirectoryURL: nil)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let largeRenderer = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 1200), format: format)
+        let largeJPEG = largeRenderer.jpegData(withCompressionQuality: 0.85) { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 1200))
+        }
+        _ = try fileStore.saveArtwork(largeJPEG, filename: "cover.jpg")
+
+        let smallRenderer = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 80), format: format)
+        let smallJPEG = smallRenderer.jpegData(withCompressionQuality: 0.85) { ctx in
+            UIColor.systemOrange.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 80, height: 80))
+        }
+        _ = try fileStore.saveArtwork(smallJPEG, filename: "small.jpg")
+
+        let loader = ArtworkLoader(fileStore: fileStore)
+        let thumb = try #require(await loader.loadImage(for: "cover.jpg", bucket: .thumbnail))
+        let large = try #require(await loader.loadImage(for: "cover.jpg", bucket: .large))
+        let small = try #require(await loader.loadImage(for: "small.jpg", bucket: .thumbnail))
+
+        #expect(max(thumb.size.width, thumb.size.height) <= 240)
+        #expect(max(large.size.width, large.size.height) == 600)
+        #expect(max(small.size.width, small.size.height) == 80)
+        #expect(loader.cachedImage(for: "cover.jpg", bucket: .thumbnail) != nil)
+        #expect(loader.cachedImage(for: "cover.jpg", bucket: .large) != nil)
+
+        loader.evict(filename: "cover.jpg")
+        #expect(loader.cachedImage(for: "cover.jpg", bucket: .thumbnail) == nil)
+        #expect(loader.cachedImage(for: "cover.jpg", bucket: .large) == nil)
+
+        // Prefetch populates cache asynchronously.
+        loader.prefetch(filenames: ["cover.jpg"], bucket: .thumbnail)
+        for _ in 0..<50 where loader.cachedImage(for: "cover.jpg", bucket: .thumbnail) == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(loader.cachedImage(for: "cover.jpg", bucket: .thumbnail) != nil)
+
+        // Prefetch + immediate cancel followed by settle must never poison missingFilenames.
+        loader.evict(filename: "cover.jpg")
+        loader.prefetch(filenames: ["cover.jpg"], bucket: .thumbnail)
+        loader.cancelPrefetch(filenames: ["cover.jpg"], bucket: .thumbnail)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(!loader.isKnownMissing(filename: "cover.jpg"))
+
+        // Prefetch promoted by loadImage survives cancelPrefetch and returns the decoded image.
+        loader.prefetch(filenames: ["cover.jpg"], bucket: .thumbnail)
+        async let promoted = loader.loadImage(for: "cover.jpg", bucket: .thumbnail)
+        loader.cancelPrefetch(filenames: ["cover.jpg"], bucket: .thumbnail)
+        #expect(await promoted != nil)
+    }
 }
