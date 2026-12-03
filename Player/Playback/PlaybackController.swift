@@ -9,6 +9,8 @@ import UIKit
 final class PlaybackController {
     let player: AVPlayer
 
+    /// Snapshot of the currently loaded item. Live playback progress lives on `position`
+    /// rather than `currentItem.position` so periodic saves do not invalidate track-level UI observers.
     private(set) var currentItem: MediaItemRecord?
     private(set) var isPlaying: Bool = false
     private(set) var position: Double = 0
@@ -18,6 +20,7 @@ final class PlaybackController {
     var onItemLoaded: (@MainActor (Bool) -> Void)?
     var onBeforePlay: (@MainActor (Bool, @escaping @MainActor (Bool) -> Void) -> Void)?
     var onPlaybackStateChanged: (@MainActor () -> Void)?
+    var onItemMetadataChanged: (@MainActor (UUID, Double?, Bool?, Date?) -> Void)?
 
     /// Tracks playback intent even if AVPlayer's `timeControlStatus` flips to `.paused`
     /// just before `AVAudioSession.interruptionNotification` arrives.
@@ -222,7 +225,8 @@ final class PlaybackController {
     @discardableResult
     private func enqueuePersistence(
         useBackgroundTask: Bool = false,
-        operation: @Sendable @escaping (LibraryDataActor) async -> Void
+        operation: @Sendable @escaping (LibraryDataActor) async throws -> Void,
+        onCommitted: (@MainActor () -> Void)? = nil
     ) -> Task<Void, Never> {
         let dataActor = self.dataActor
         let bgToken = useBackgroundTask ? BackgroundTaskToken(name: "SaveResumePosition") : nil
@@ -231,8 +235,16 @@ final class PlaybackController {
             if let previousTask {
                 await previousTask.value
             }
-            await operation(dataActor)
-            NotificationCenter.default.post(name: .libraryDidChange, object: nil)
+            do {
+                try await operation(dataActor)
+                if let onCommitted {
+                    await MainActor.run {
+                        onCommitted()
+                    }
+                }
+            } catch {
+                // Keep in-memory state aligned with SQLite on persistence failure.
+            }
             bgToken?.end()
         }
         pendingPersistTask = task
@@ -240,9 +252,14 @@ final class PlaybackController {
     }
 
     private func recordLastPlayed(id: UUID, playedAt: Date) {
-        enqueuePersistence { dataActor in
-            try? await dataActor.recordLastPlayed(id: id, playedAt: playedAt)
-        }
+        enqueuePersistence(
+            operation: { dataActor in
+                try await dataActor.recordLastPlayed(id: id, playedAt: playedAt)
+            },
+            onCommitted: { [weak self] in
+                self?.onItemMetadataChanged?(id, nil, nil, playedAt)
+            }
+        )
     }
 
     func pause() {
@@ -317,9 +334,14 @@ final class PlaybackController {
         lastSavedAt = clock.now()
 
         let itemID = latestItem.id
-        let persistTask = enqueuePersistence { dataActor in
-            try? await dataActor.updatePlaybackProgress(id: itemID, position: persistedPosition, isPlayed: isPlayed)
-        }
+        let persistTask = enqueuePersistence(
+            operation: { dataActor in
+                try await dataActor.updatePlaybackProgress(id: itemID, position: persistedPosition, isPlayed: isPlayed)
+            },
+            onCommitted: { [weak self] in
+                self?.onItemMetadataChanged?(itemID, persistedPosition, isPlayed, nil)
+            }
+        )
         await persistTask.value
         onPlaybackStateChanged?()
     }
@@ -450,17 +472,25 @@ final class PlaybackController {
         lastSavedAt = now
 
         let state = ResumePolicy.persistedState(position: position, duration: duration)
-        let updatedItem = item.with(
-            duration: duration > 0 ? duration : item.duration,
-            position: state.position,
-            isPlayed: state.isPlayed
-        )
-        currentItem = updatedItem
+        let effectiveDuration = duration > 0 ? duration : item.duration
+        if state.isPlayed != item.isPlayed || abs(effectiveDuration - item.duration) > 0.25 {
+            currentItem = item.with(
+                duration: effectiveDuration,
+                position: state.position,
+                isPlayed: state.isPlayed
+            )
+        }
 
         let itemID = item.id
-        enqueuePersistence(useBackgroundTask: useBackgroundTask) { dataActor in
-            try? await dataActor.updatePlaybackProgress(id: itemID, position: state.position, isPlayed: state.isPlayed)
-        }
+        enqueuePersistence(
+            useBackgroundTask: useBackgroundTask,
+            operation: { dataActor in
+                try await dataActor.updatePlaybackProgress(id: itemID, position: state.position, isPlayed: state.isPlayed)
+            },
+            onCommitted: { [weak self] in
+                self?.onItemMetadataChanged?(itemID, state.position, state.isPlayed, nil)
+            }
+        )
     }
 
     /// Exposed internally for deterministic autoplay/end-of-item unit testing.
@@ -479,9 +509,14 @@ final class PlaybackController {
         guard activeLoadToken == loadToken, !wantsAutoplay else { return }
 
         let finishedID = finished.id
-        let persistTask = enqueuePersistence { dataActor in
-            try? await dataActor.updatePlaybackProgress(id: finishedID, position: 0, isPlayed: true)
-        }
+        let persistTask = enqueuePersistence(
+            operation: { dataActor in
+                try await dataActor.updatePlaybackProgress(id: finishedID, position: 0, isPlayed: true)
+            },
+            onCommitted: { [weak self] in
+                self?.onItemMetadataChanged?(finishedID, 0, true, nil)
+            }
+        )
         await persistTask.value
         guard activeLoadToken == loadToken, !wantsAutoplay else { return }
 

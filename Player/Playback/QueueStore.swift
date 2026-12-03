@@ -13,10 +13,25 @@ struct QueueItemRecord: Identifiable, Hashable, Sendable {
 @Observable
 final class QueueStore {
     private(set) var entries: [QueueItemRecord] = []
+    var beforeReload: (@MainActor () async -> Void)?
+
+    private struct PlaybackPatch {
+        var position: Double?
+        var isPlayed: Bool?
+        var lastPlayedAt: Date?
+
+        mutating func merge(position: Double?, isPlayed: Bool?, lastPlayedAt: Date?) {
+            if let position { self.position = position }
+            if let isPlayed { self.isPlayed = isPlayed }
+            if let lastPlayedAt { self.lastPlayedAt = lastPlayedAt }
+        }
+    }
 
     private let dataActor: LibraryDataActor
     private var observerToken: (any NSObjectProtocol)?
     private var reloadGeneration: UInt64 = 0
+    private var activeReloadCount = 0
+    private var patchesDuringReload: [UUID: PlaybackPatch] = [:]
 
     init(dataActor: LibraryDataActor) {
         self.dataActor = dataActor
@@ -40,10 +55,76 @@ final class QueueStore {
     func reload() async {
         reloadGeneration &+= 1
         let generation = reloadGeneration
-        guard let fetched = try? await dataActor.fetchQueueRecords() else { return }
+        activeReloadCount += 1
+        if activeReloadCount == 1 {
+            patchesDuringReload.removeAll(keepingCapacity: true)
+        }
+        defer {
+            activeReloadCount -= 1
+            if activeReloadCount == 0 {
+                patchesDuringReload.removeAll(keepingCapacity: true)
+            }
+        }
+
+        await beforeReload?()
         guard generation == reloadGeneration else { return }
+        guard var fetched = try? await dataActor.fetchQueueRecords() else { return }
+        guard generation == reloadGeneration else { return }
+
+        if !patchesDuringReload.isEmpty {
+            for index in fetched.indices {
+                if let patch = patchesDuringReload[fetched[index].item.id] {
+                    let entry = fetched[index]
+                    fetched[index] = QueueItemRecord(
+                        entryID: entry.entryID,
+                        sortIndex: entry.sortIndex,
+                        item: entry.item.with(
+                            position: patch.position,
+                            isPlayed: patch.isPlayed,
+                            lastPlayedAt: patch.lastPlayedAt
+                        )
+                    )
+                }
+            }
+        }
+
         if entries != fetched {
             entries = fetched
+        }
+    }
+
+    func applyPlaybackPatch(
+        id: UUID,
+        position: Double? = nil,
+        isPlayed: Bool? = nil,
+        lastPlayedAt: Date? = nil
+    ) {
+        let safePosition = position.map { $0.isFinite ? max(0, $0) : 0 }
+        if activeReloadCount > 0 {
+            var patch = patchesDuringReload[id] ?? PlaybackPatch()
+            patch.merge(position: safePosition, isPlayed: isPlayed, lastPlayedAt: lastPlayedAt)
+            patchesDuringReload[id] = patch
+        }
+        var changed = false
+        var updatedEntries = entries
+        for index in updatedEntries.indices where updatedEntries[index].item.id == id {
+            let entry = updatedEntries[index]
+            let updatedItem = entry.item.with(
+                position: safePosition,
+                isPlayed: isPlayed,
+                lastPlayedAt: lastPlayedAt
+            )
+            if updatedItem != entry.item {
+                updatedEntries[index] = QueueItemRecord(
+                    entryID: entry.entryID,
+                    sortIndex: entry.sortIndex,
+                    item: updatedItem
+                )
+                changed = true
+            }
+        }
+        if changed {
+            entries = updatedEntries
         }
     }
 

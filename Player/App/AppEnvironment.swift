@@ -100,6 +100,28 @@ final class AppEnvironment {
             )
         }
 
+        playbackController.onItemMetadataChanged = { [weak libraryStore, weak queueStore] id, position, isPlayed, lastPlayedAt in
+            libraryStore?.applyPlaybackPatch(
+                id: id,
+                position: position,
+                isPlayed: isPlayed,
+                lastPlayedAt: lastPlayedAt
+            )
+            queueStore?.applyPlaybackPatch(
+                id: id,
+                position: position,
+                isPlayed: isPlayed,
+                lastPlayedAt: lastPlayedAt
+            )
+        }
+
+        libraryStore.beforeReload = { [weak playbackController] in
+            await playbackController?.flushPendingPersistence()
+        }
+        queueStore.beforeReload = { [weak playbackController] in
+            await playbackController?.flushPendingPersistence()
+        }
+
         libraryStore.onItemDeleted = { [weak playbackController, weak queueStore] id in
             playbackController?.handleItemDeleted(id: id)
             Task { @MainActor in

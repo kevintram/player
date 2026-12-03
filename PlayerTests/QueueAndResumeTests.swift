@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import Player
 
@@ -168,5 +169,84 @@ struct QueueAndResumeTests {
         // Clear queue.
         await queueStore.clear()
         #expect(queueStore.entries.isEmpty)
+    }
+
+    @Test
+    func playbackPatchesKeepLibraryAndQueueInSyncWithoutReloadNotifications() async throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let fileStore = FakeFileStore()
+        let inspector = FakeMediaInspector()
+        let clock = FakeClock(now: Date(timeIntervalSince1970: 5_000))
+        let suiteName = "com.kevintram.player.patch.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            modelContainer: container,
+            fileStore: fileStore,
+            mediaInspector: inspector,
+            clock: clock,
+            settings: SettingsStore(userDefaults: defaults),
+            audioSession: nil,
+            nowPlaying: nil
+        )
+
+        let id = UUID()
+        try await env.dataActor.insertReadyItem(
+            id: id,
+            relativePath: "ep.m4a",
+            fingerprint: "fp-patch",
+            title: "Patch Test",
+            format: "M4A",
+            isVideo: false,
+            duration: 1_000,
+            artworkFile: nil,
+            dateAdded: clock.now()
+        )
+        await env.libraryStore.reload()
+        await env.queueStore.playLast(itemID: id)
+
+        let notificationCount = Mutex(0)
+        let token = NotificationCenter.default.addObserver(
+            forName: .libraryDidChange,
+            object: nil,
+            queue: .main
+        ) { _ in
+            notificationCount.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        let item = try #require(env.libraryStore.item(withID: id))
+        env.playbackController.load(item, autoplay: false, savePrevious: false)
+        clock.advance(by: 6)
+        env.playbackController.previewScrub(to: 250)
+        env.playbackController.persistCurrentPosition(force: false)
+        await env.playbackController.flushPendingPersistence()
+
+        #expect(env.libraryStore.item(withID: id)?.position == 250)
+        #expect(env.queueStore.entries.first?.item.position == 250)
+
+        await env.playbackController.setCurrentItemPlayed(true)
+        #expect(env.libraryStore.item(withID: id)?.isPlayed == true)
+        #expect(env.libraryStore.item(withID: id)?.position == 0)
+        #expect(env.queueStore.entries.first?.item.isPlayed == true)
+
+        // Sanitizes non-finite/negative positions and handles unknown IDs cleanly.
+        env.libraryStore.applyPlaybackPatch(id: id, position: .nan)
+        #expect(env.libraryStore.item(withID: id)?.position == 0)
+        env.libraryStore.applyPlaybackPatch(id: id, position: -42)
+        #expect(env.libraryStore.item(withID: id)?.position == 0)
+        env.libraryStore.applyPlaybackPatch(id: UUID(), position: 50)
+
+        // LibraryStore.setPlayed updates both in-memory and SQLite without broadcasting .libraryDidChange.
+        await env.libraryStore.setPlayed(false, for: id)
+        #expect(env.libraryStore.item(withID: id)?.isPlayed == false)
+        let dbItem = try #require(try await env.dataActor.fetchAllLibraryRecords().first { $0.id == id })
+        #expect(dbItem.isPlayed == false)
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            OperationQueue.main.addOperation { cont.resume() }
+        }
+        #expect(notificationCount.withLock { $0 } == 0)
     }
 }

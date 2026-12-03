@@ -123,6 +123,19 @@ final class LibraryStore {
     private(set) var highlightedIDs: Set<UUID> = []
 
     var onItemDeleted: (@MainActor (UUID) -> Void)?
+    var beforeReload: (@MainActor () async -> Void)?
+
+    private struct PlaybackPatch {
+        var position: Double?
+        var isPlayed: Bool?
+        var lastPlayedAt: Date?
+
+        mutating func merge(position: Double?, isPlayed: Bool?, lastPlayedAt: Date?) {
+            if let position { self.position = position }
+            if let isPlayed { self.isPlayed = isPlayed }
+            if let lastPlayedAt { self.lastPlayedAt = lastPlayedAt }
+        }
+    }
 
     private let dataActor: LibraryDataActor
     private let fileStore: any FileStoreProtocol
@@ -130,6 +143,8 @@ final class LibraryStore {
     private var observerToken: (any NSObjectProtocol)?
     private var highlightTasks: [UUID: Task<Void, Never>] = [:]
     private var reloadGeneration: UInt64 = 0
+    private var activeReloadCount = 0
+    private var patchesDuringReload: [UUID: PlaybackPatch] = [:]
 
     init(
         dataActor: LibraryDataActor,
@@ -207,8 +222,34 @@ final class LibraryStore {
         await PerformanceSignposts.measureAsync(PerformanceSignposts.libraryReload) {
             reloadGeneration &+= 1
             let generation = reloadGeneration
-            guard let records = try? await dataActor.fetchAllLibraryRecords() else { return }
+            activeReloadCount += 1
+            if activeReloadCount == 1 {
+                patchesDuringReload.removeAll(keepingCapacity: true)
+            }
+            defer {
+                activeReloadCount -= 1
+                if activeReloadCount == 0 {
+                    patchesDuringReload.removeAll(keepingCapacity: true)
+                }
+            }
+
+            await beforeReload?()
             guard generation == reloadGeneration else { return }
+            guard var records = try? await dataActor.fetchAllLibraryRecords() else { return }
+            guard generation == reloadGeneration else { return }
+
+            if !patchesDuringReload.isEmpty {
+                for index in records.indices {
+                    if let patch = patchesDuringReload[records[index].id] {
+                        records[index] = records[index].with(
+                            position: patch.position,
+                            isPlayed: patch.isPlayed,
+                            lastPlayedAt: patch.lastPlayedAt
+                        )
+                    }
+                }
+            }
+
             if items != records {
                 items = records
             }
@@ -257,10 +298,36 @@ final class LibraryStore {
         items.removeAll { $0.id == id }
     }
 
+    func applyPlaybackPatch(
+        id: UUID,
+        position: Double? = nil,
+        isPlayed: Bool? = nil,
+        lastPlayedAt: Date? = nil
+    ) {
+        let safePosition = position.map { $0.isFinite ? max(0, $0) : 0 }
+        if activeReloadCount > 0 {
+            var patch = patchesDuringReload[id] ?? PlaybackPatch()
+            patch.merge(position: safePosition, isPlayed: isPlayed, lastPlayedAt: lastPlayedAt)
+            patchesDuringReload[id] = patch
+        }
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let existing = items[index]
+        let updated = existing.with(
+            position: safePosition,
+            isPlayed: isPlayed,
+            lastPlayedAt: lastPlayedAt
+        )
+        guard updated != existing else { return }
+        items[index] = updated
+    }
+
     func setPlayed(_ isPlayed: Bool, for id: UUID) async {
-        try? await dataActor.updatePlaybackProgress(id: id, position: 0, isPlayed: isPlayed)
-        await reload()
-        NotificationCenter.default.post(name: .libraryDidChange, object: nil)
+        do {
+            try await dataActor.updatePlaybackProgress(id: id, position: 0, isPlayed: isPlayed)
+        } catch {
+            return
+        }
+        applyPlaybackPatch(id: id, position: 0, isPlayed: isPlayed)
     }
 
     private static func normalizeForSearch(_ text: String) -> String {

@@ -298,10 +298,13 @@ final class PerformanceBenchmarkTests: XCTestCase {
             }
         }
         let changeCount = libraryDidChangeCount.withLock { $0 }
+        XCTAssertEqual(changeCount, 0, "Periodic playback progress saves must not broadcast .libraryDidChange")
+        XCTAssertEqual(env.libraryStore.item(withID: ids[0])?.position, 100)
+        XCTAssertEqual(env.libraryStore.item(withID: ids[0])?.isPlayed, false)
+        let persisted = try await env.dataActor.fetchAllLibraryRecords().first { $0.id == ids[0] }
+        XCTAssertEqual(persisted?.position, 100)
+        XCTAssertEqual(persisted?.isPlayed, false)
         print(String(format: "[BENCH] PlaybackProgress10SavesOn1000Items: %.2f ms (libraryDidChange notifications: %d)", elapsed.milliseconds, changeCount))
-        // Let any notification-triggered reloads drain before deleting the temporary SQLite store.
-        await env.libraryStore.reload()
-        await env.queueStore.reload()
     }
 
     func testBenchmark_BatchImport50FilesOn1000Existing() async throws {
