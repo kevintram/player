@@ -1,0 +1,258 @@
+import Foundation
+import SwiftData
+
+struct LibrarySyncResult: Equatable, Sendable {
+    let addedIDs: [UUID]
+    let incomingAddedIDs: [UUID]
+    let renamedIDs: [UUID]
+    let removedIDs: [UUID]
+    let failures: [ImportFailure]
+
+    static let empty = LibrarySyncResult(
+        addedIDs: [],
+        incomingAddedIDs: [],
+        renamedIDs: [],
+        removedIDs: [],
+        failures: []
+    )
+}
+
+actor LibrarySync {
+    private let fileStore: any FileStoreProtocol
+    private let importService: ImportService
+    private let clock: any ClockProtocol
+    private let dataActor: LibraryDataActor
+    private let onLibraryChanged: @Sendable () -> Void
+
+    private var inFlightTask: Task<LibrarySyncResult, Never>?
+    private var hasPendingResync = false
+
+    init(
+        dataActor: LibraryDataActor,
+        fileStore: any FileStoreProtocol,
+        importService: ImportService,
+        clock: any ClockProtocol,
+        onLibraryChanged: @escaping @Sendable () -> Void = {}
+    ) {
+        self.dataActor = dataActor
+        self.fileStore = fileStore
+        self.importService = importService
+        self.clock = clock
+        self.onLibraryChanged = onLibraryChanged
+    }
+
+    init(
+        modelContainer: ModelContainer,
+        fileStore: any FileStoreProtocol,
+        importService: ImportService,
+        clock: any ClockProtocol,
+        onLibraryChanged: @escaping @Sendable () -> Void = {}
+    ) {
+        self.init(
+            dataActor: LibraryDataActor(modelContainer: modelContainer),
+            fileStore: fileStore,
+            importService: importService,
+            clock: clock,
+            onLibraryChanged: onLibraryChanged
+        )
+    }
+
+    /// Runs a serialized sync. Overlapping callers coalesce cleanly onto the in-flight pass.
+    func sync() async -> LibrarySyncResult {
+        if let existing = inFlightTask {
+            hasPendingResync = true
+            let firstResult = await existing.value
+            if hasPendingResync {
+                hasPendingResync = false
+                return await sync()
+            }
+            return firstResult
+        }
+
+        let task = Task {
+            let result = await self.performSyncPass()
+            self.clearInFlightTask()
+            return result
+        }
+        inFlightTask = task
+        return await task.value
+    }
+
+    private func clearInFlightTask() {
+        inFlightTask = nil
+    }
+
+    private func performSyncPass() async -> LibrarySyncResult {
+        var failures: [ImportFailure] = []
+        var incomingMovedPaths = Set<String>()
+
+        // 1. Drain files handed over by the Share Extension in App Group Incoming/.
+        if let incomingURLs = try? fileStore.listIncomingFiles() {
+            for incomingURL in incomingURLs {
+                let filename = incomingURL.lastPathComponent
+                guard SupportedMediaFormat(url: incomingURL) != nil else {
+                    failures.append(
+                        ImportFailure(
+                            filename: filename,
+                            reason: .unsupportedFormat(incomingURL.pathExtension.uppercased())
+                        )
+                    )
+                    try? fileStore.deleteIncomingFile(at: incomingURL)
+                    continue
+                }
+
+                do {
+                    let movedRelativePath = try await fileStore.moveIncomingToDocuments(from: incomingURL)
+                    incomingMovedPaths.insert(movedRelativePath)
+                } catch {
+                    failures.append(ImportFailure(filename: filename, reason: ImportFailureReason.from(error)))
+                }
+            }
+        }
+
+        // 2. Read Documents/ and DB snapshots. Abort without mutating if either fails so transient errors never wipe data.
+        let allDiskPaths: [String]
+        let existingSnapshots: [MediaItemSyncSnapshot]
+        do {
+            allDiskPaths = try fileStore.listFilesInDocuments()
+            existingSnapshots = try await dataActor.allItemSnapshots()
+        } catch {
+            return LibrarySyncResult(
+                addedIDs: [],
+                incomingAddedIDs: [],
+                renamedIDs: [],
+                removedIDs: [],
+                failures: failures
+            )
+        }
+
+        let activeImports = await importService.activeSnapshot()
+
+        // 3. Purge stale .waiting/.importing rows left behind by a previous crash or force-quit.
+        var purgedOrphans = false
+        let orphanedPlaceholderIDs = existingSnapshots
+            .filter { $0.importState != .ready && !activeImports.itemIDs.contains($0.id) }
+            .map(\.id)
+        if !orphanedPlaceholderIDs.isEmpty {
+            try? await dataActor.deleteItems(ids: orphanedPlaceholderIDs)
+            purgedOrphans = true
+        }
+
+        let playableDiskPaths = allDiskPaths.filter {
+            SupportedMediaFormat(url: fileStore.mediaURL(forRelativePath: $0)) != nil
+        }
+        let diskPathSet = Set(playableDiskPaths)
+
+        let readySnapshots = existingSnapshots.filter { $0.importState == .ready }
+        var knownRelativePaths = activeImports.relativePaths
+        var presentFingerprints = activeImports.fingerprints
+        var missingByFingerprint: [String: [MediaItemSyncSnapshot]] = [:]
+        var missingSnapshots: [MediaItemSyncSnapshot] = []
+
+        for snapshot in readySnapshots {
+            if diskPathSet.contains(snapshot.relativePath) {
+                knownRelativePaths.insert(snapshot.relativePath)
+                if !snapshot.fingerprint.isEmpty {
+                    presentFingerprints.insert(snapshot.fingerprint)
+                }
+            } else {
+                missingSnapshots.append(snapshot)
+                if !snapshot.fingerprint.isEmpty {
+                    missingByFingerprint[snapshot.fingerprint, default: []].append(snapshot)
+                }
+            }
+        }
+
+        // 4. Reconcile untracked files on disk: match renames by fingerprint, skip duplicates, import new files.
+        var addedIDs: [UUID] = []
+        var incomingAddedIDs: [UUID] = []
+        var renamedIDs: [UUID] = []
+        var matchedMissingIDs = Set<UUID>()
+
+        let untrackedPaths = playableDiskPaths.filter { !knownRelativePaths.contains($0) }
+        let baseDate = clock.now()
+
+        for (index, relativePath) in untrackedPaths.enumerated() {
+            let fileURL = fileStore.mediaURL(forRelativePath: relativePath)
+            let isFromIncoming = incomingMovedPaths.contains(relativePath)
+
+            let fingerprint: String
+            do {
+                fingerprint = try await fileStore.fingerprint(for: fileURL)
+            } catch {
+                if isFromIncoming {
+                    try? fileStore.deleteFile(atRelativePath: relativePath)
+                }
+                failures.append(ImportFailure(filename: fileURL.lastPathComponent, reason: ImportFailureReason.from(error)))
+                continue
+            }
+
+            if var candidates = missingByFingerprint[fingerprint], !candidates.isEmpty {
+                let matched = candidates.removeFirst()
+                do {
+                    try await dataActor.updateRelativePath(id: matched.id, newRelativePath: relativePath)
+                    missingByFingerprint[fingerprint] = candidates
+                    matchedMissingIDs.insert(matched.id)
+                    presentFingerprints.insert(fingerprint)
+                    renamedIDs.append(matched.id)
+                } catch {
+                    failures.append(ImportFailure(filename: fileURL.lastPathComponent, reason: .unreadableFile))
+                }
+                continue
+            }
+
+            if presentFingerprints.contains(fingerprint) {
+                if isFromIncoming {
+                    try? fileStore.deleteFile(atRelativePath: relativePath)
+                }
+                continue
+            }
+
+            let timestamp = baseDate.addingTimeInterval(Double(untrackedPaths.count - index) * 0.001)
+            let result = await importService.importExistingDocumentFile(
+                relativePath: relativePath,
+                fingerprint: fingerprint,
+                dateAdded: timestamp
+            )
+            switch result {
+            case .success(let newID):
+                presentFingerprints.insert(fingerprint)
+                addedIDs.append(newID)
+                if isFromIncoming {
+                    incomingAddedIDs.append(newID)
+                }
+            case .failure(let failure):
+                if isFromIncoming {
+                    try? fileStore.deleteFile(atRelativePath: relativePath)
+                }
+                failures.append(failure)
+            }
+        }
+
+        // 5. Remove MediaItems (and cascaded QueueEntry rows) whose files are gone, then clean up artwork.
+        var removedIDs: [UUID] = []
+        for snapshot in missingSnapshots where !matchedMissingIDs.contains(snapshot.id) {
+            do {
+                try await dataActor.deleteItem(id: snapshot.id)
+                if let artworkFile = snapshot.artworkFile {
+                    try? fileStore.deleteArtwork(filename: artworkFile)
+                }
+                removedIDs.append(snapshot.id)
+            } catch {
+                continue
+            }
+        }
+
+        if purgedOrphans || !addedIDs.isEmpty || !renamedIDs.isEmpty || !removedIDs.isEmpty {
+            onLibraryChanged()
+        }
+
+        return LibrarySyncResult(
+            addedIDs: addedIDs,
+            incomingAddedIDs: incomingAddedIDs,
+            renamedIDs: renamedIDs,
+            removedIDs: removedIDs,
+            failures: failures
+        )
+    }
+}

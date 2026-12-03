@@ -13,9 +13,14 @@ final class FakeFileStore: FileStoreProtocol, Sendable {
         var incomingFiles: [URL: String] = [:] // incomingURL -> fingerprint
         var artworkFiles: [String: Data] = [:]
         var copyFailuresByFilename: [String: Error] = [:]
+        var listDocumentsError: Error?
     }
 
     private let state = Mutex(State())
+
+    func setListDocumentsError(_ error: Error?) {
+        state.withLock { $0.listDocumentsError = error }
+    }
 
     init(
         documentsURL: URL = URL(fileURLWithPath: "/fake/Documents", isDirectory: true),
@@ -55,7 +60,12 @@ final class FakeFileStore: FileStoreProtocol, Sendable {
     }
 
     func listFilesInDocuments() throws -> [String] {
-        state.withLock { $0.documentFiles.keys.sorted() }
+        try state.withLock { s in
+            if let error = s.listDocumentsError {
+                throw error
+            }
+            return s.documentFiles.keys.sorted()
+        }
     }
 
     func listIncomingFiles() throws -> [URL] {
@@ -108,6 +118,10 @@ final class FakeFileStore: FileStoreProtocol, Sendable {
             s.documentFiles[dest] = fp
             return dest
         }
+    }
+
+    func deleteIncomingFile(at incomingURL: URL) throws {
+        state.withLock { _ = $0.incomingFiles.removeValue(forKey: incomingURL) }
     }
 
     func deleteFile(atRelativePath relativePath: String) throws {

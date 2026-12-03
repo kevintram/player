@@ -128,6 +128,20 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         }
     }
 
+    func deleteIncomingFile(at incomingURL: URL) throws {
+        guard let incomingDirectoryURL else { return }
+        let candidate = incomingURL.resolvingSymlinksInPath().standardizedFileURL
+        let basePath = incomingDirectoryURL.path
+        let prefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        guard candidate.path.hasPrefix(prefix) else {
+            throw FileStoreError.invalidPath(incomingURL.path)
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: candidate.path) {
+            try fm.removeItem(at: candidate)
+        }
+    }
+
     func deleteFile(atRelativePath relativePath: String) throws {
         let url = try validatedURL(forRelativePath: relativePath, under: documentsURL)
         let fm = FileManager.default

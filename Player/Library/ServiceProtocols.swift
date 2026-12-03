@@ -72,6 +72,7 @@ protocol FileStoreProtocol: Sendable {
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> String
     func moveIncomingToDocuments(from incomingURL: URL) async throws -> String
+    func deleteIncomingFile(at incomingURL: URL) throws
     func deleteFile(atRelativePath relativePath: String) throws
     func fileExists(atRelativePath relativePath: String) -> Bool
     func saveArtwork(_ data: Data, filename: String) throws -> String

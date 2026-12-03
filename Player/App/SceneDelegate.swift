@@ -24,4 +24,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.makeKeyAndVisible()
         self.window = window
     }
+
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        guard let env = environment else { return }
+        Task {
+            _ = await env.librarySync.sync()
+        }
+    }
 }
