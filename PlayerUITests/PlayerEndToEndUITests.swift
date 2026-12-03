@@ -159,22 +159,60 @@ final class PlayerEndToEndUITests: XCTestCase {
         sleep(1)
         capture("01_library_with_mini_player")
 
-        // 7. Open Search tab and filter
+        // 7. Open Collections tab -> verify Coming Soon & Mini Player visible
+        let collectionsTab = app.tabBars.buttons["Collections"]
+        XCTAssertTrue(collectionsTab.waitForExistence(timeout: 3))
+        collectionsTab.tap()
+        XCTAssertTrue(app.staticTexts["Coming Soon"].waitForExistence(timeout: 4))
+        let miniPlayerButton = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH 'Now Playing:'")
+        ).firstMatch
+        XCTAssertTrue(miniPlayerButton.waitForExistence(timeout: 3))
+        sleep(1)
+        capture("08_collections")
+
+        // Switch back to Library before opening Search so previous tab is Library
+        let libraryTab = app.tabBars.buttons["Library"]
+        XCTAssertTrue(libraryTab.waitForExistence(timeout: 3))
+        libraryTab.tap()
+        XCTAssertTrue(audioChip.waitForExistence(timeout: 4))
+
+        // 8. Open Photos-style Search -> verify Recently Played, auto-focused bottom search bar & hidden mini player
         let searchTab = app.tabBars.buttons["Search"]
         XCTAssertTrue(searchTab.waitForExistence(timeout: 3))
         searchTab.tap()
 
         let searchField = app.searchFields.firstMatch
         XCTAssertTrue(searchField.waitForExistence(timeout: 4))
-        searchField.tap()
+        XCTAssertTrue(app.staticTexts["Recently Played"].waitForExistence(timeout: 4))
+        XCTAssertTrue(miniPlayerButton.waitForNonExistence(timeout: 3))
+        sleep(1)
+        capture("07a_search_opened")
+
+        // Verify tapping ✕ dismisses Search back to Library and restores the Mini Player
+        let cancelSearchButton = app.buttons["Close"]
+        if cancelSearchButton.waitForExistence(timeout: 2) {
+            cancelSearchButton.tap()
+        } else {
+            app.buttons["Cancel"].tap()
+        }
+        XCTAssertTrue(audioChip.waitForExistence(timeout: 4))
+        XCTAssertTrue(miniPlayerButton.waitForExistence(timeout: 4))
+
+        // Re-open Search and filter
+        XCTAssertTrue(searchTab.waitForExistence(timeout: 3))
+        searchTab.tap()
+        XCTAssertTrue(searchField.waitForExistence(timeout: 4))
+        XCTAssertTrue(miniPlayerButton.waitForNonExistence(timeout: 3))
+
         searchField.typeText("dark")
 
         let videoResult = mediaRow(in: app, startingWith: "Ep 12: How we see the dark")
         XCTAssertTrue(videoResult.waitForExistence(timeout: 4))
         sleep(1)
-        capture("06_search")
+        capture("07b_search_results")
 
-        // 8. Tap video item -> verify Video Player (AVPlayerLayer)
+        // 9. Tap video item -> verify Video Player (AVPlayerLayer)
         videoResult.tap()
         XCTAssertTrue(closePlayer.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Ep 12: How we see the dark"].waitForExistence(timeout: 4))

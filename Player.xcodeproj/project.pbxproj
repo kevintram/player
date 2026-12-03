@@ -45,6 +45,7 @@
 		8D2C64ABFC12FFEA6ACC2C0F /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0289E1F0CDFB300832EA5B39 /* SceneDelegate.swift */; };
 		8E209637DFF3AAC7725E423D /* FakeMediaInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 305AA341FF1F9A7FC613256E /* FakeMediaInspector.swift */; };
 		96B1CB6EFA409FA4BC3D2F86 /* AudioSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88699253DF0E360EF7463130 /* AudioSessionTests.swift */; };
+		98A016F0F55A22476363199C /* CollectionsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 402BC110CC2F87F362E3C2AF /* CollectionsViewController.swift */; };
 		A4575122A585BE0016B95FCA /* MediaItemCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = E35F3A24ADE3ECBA5CE0D250 /* MediaItemCell.swift */; };
 		A47F75D04E2A5E977E5F8A6E /* AppGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E724C2D9FBC1734DDA83C29 /* AppGroup.swift */; };
 		AB6382DBE978722FA9469ED1 /* AVFoundationMediaInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80C4F631ACAF3B554D11B359 /* AVFoundationMediaInspector.swift */; };
@@ -123,6 +124,7 @@
 		3541049FD823D85C6834D4F2 /* ServiceProtocols.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServiceProtocols.swift; sourceTree = "<group>"; };
 		35B6127EE306EFAE4CADAA4C /* ImportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportService.swift; sourceTree = "<group>"; };
 		3E03B7013B727C7CA7C00766 /* ToastView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToastView.swift; sourceTree = "<group>"; };
+		402BC110CC2F87F362E3C2AF /* CollectionsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionsViewController.swift; sourceTree = "<group>"; };
 		406730C1498764E840CD8335 /* DurationFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DurationFormatter.swift; sourceTree = "<group>"; };
 		458AF72FAF35BACA34F1E713 /* FakeClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FakeClock.swift; sourceTree = "<group>"; };
 		4753C199878A988BB2731BCB /* ImportServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportServiceTests.swift; sourceTree = "<group>"; };
@@ -197,6 +199,7 @@
 		3D1E4A4C11F97C0D8880ABE5 /* Library */ = {
 			isa = PBXGroup;
 			children = (
+				402BC110CC2F87F362E3C2AF /* CollectionsViewController.swift */,
 				7761756475A90FB65F269C11 /* EmptyLibraryView.swift */,
 				04395C6A0AC8C297C9D5E4A0 /* ImportCoordinator.swift */,
 				322D32CA1180744F13B74B9A /* LibraryFilterHeaderView.swift */,
@@ -539,6 +542,7 @@
 				1EB2131B5395F828E6AF1A50 /* ArtworkLoader.swift in Sources */,
 				E91F8BFB69814199D6B1824E /* ArtworkTileView.swift in Sources */,
 				8BCC04C85E4475809B75D09D /* AudioSessionService.swift in Sources */,
+				98A016F0F55A22476363199C /* CollectionsViewController.swift in Sources */,
 				8BDCD679AA094590EDD07A91 /* DurationFormatter.swift in Sources */,
 				DC26F4A38B8F102C46612BFF /* EmptyLibraryView.swift in Sources */,
 				5A6014893EEE1F56FFD88F01 /* GlassSupport.swift in Sources */,

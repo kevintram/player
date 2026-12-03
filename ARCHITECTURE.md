@@ -79,6 +79,7 @@ PlayerTests/
   var isPlayed: Bool
   var artworkFile: String?      // in Application Support/Artwork/
   var dateAdded: Date
+  var lastPlayedAt: Date?       // stamped when playback starts; drives Search Recently Played
   var importState: ImportState  // .importing(progress) / .ready / .failed
 }
 
@@ -158,11 +159,13 @@ At the end of a batch, all failures are shown in **one** alert (A5). When files 
 
 ## 8. Screens (UIKit)
 
-- **Root:** `UITabBarController` with a Library tab and a search tab (`UISearchTab`). The **mini player** lives in the tab bar's bottom accessory (`UITabAccessory`, new in iOS 26), the same way Apple Podcasts does it.
-- **Library:** `UICollectionView` with a list layout and a diffable data source. It contains the All / Audio / Video filter, the rows and the empty state (A1). The + button opens a `UIMenu` (A2).
-- **Player:** presented over Library. It's one screen for audio and video: artwork or `VideoView`, title, format, scrubber, transport, and a glass toolbar with speed, AirPlay and Up Next.
-- **Up Next:** a sheet (`UISheetPresentationController`) with drag to reorder, swipe to remove, and Clear.
-- **Speed:** a glass popover anchored to the speed button.
+- **Root:** `UITabBarController` with a Library tab, a Collections tab (`square.grid.2x2`, currently a Coming Soon placeholder), and a prominent search tab (`UISearchTab` with `automaticallyActivatesSearch = true`) that draws as a separate round glass button on the right, like Photos on iOS 26. The **mini player** lives in the tab bar's bottom accessory (`UITabAccessory`, new in iOS 26) on Library and Collections, and hides while searching.
+- **Library:** `UICollectionView` with a list layout (no row separators) and a diffable data source. It contains the All / Audio / Video filter, the rows and the empty state (A1). The + button opens a `UIMenu` (A2).
+- **Collections:** placeholder screen with a large "Collections" title and a centered faded `square.grid.2x2` icon with "Coming Soon".
+- **Search:** Photos-style bottom search bar (`Search your library`) with keyboard auto-activation and a dismiss `✕` returning to the previous tab. Before typing, shows a large "Search" title and a "Recently Played" row of up to 3 square artwork tiles (backed by `MediaItem.lastPlayedAt`); typing replaces it with matching Library-style rows (no separators, swipe to delete, long-press menu).
+- **Player:** presented full-screen over Library with an Apple Podcasts-style full-bleed artwork backdrop and light status bar. It's one screen for audio and video: artwork or `VideoView`, title, format, scrubber, transport, and a glass toolbar with speed, AirPlay and Up Next.
+- **Up Next:** a dark smoked-glass sheet (`UISheetPresentationController`) with drag to reorder, swipe to remove, and Clear.
+- **Speed:** a dark glass popover anchored to the speed button.
 - **Glass:** system components where they exist; for our own floating views, `UIGlassEffect` in a `UIVisualEffectView`.
 - **Appearance:** supports both Light and Dark mode (white/black ground and ink; artwork is the only colour).
 - **Text:** SF Pro (the system font) everywhere. **Icons:** SF Symbols everywhere.

@@ -3,16 +3,28 @@ import UIKit
 final class RootTabBarController: UITabBarController {
     private let environment: AppEnvironment
     let libraryViewController: LibraryViewController
+    let collectionsViewController: CollectionsViewController
     let searchViewController: SearchViewController
     private var libraryTab: UITab!
+    private var collectionsTab: UITab!
+    private var searchTab: UISearchTab!
     private let miniPlayerView = MiniPlayerAccessoryView()
     private var miniPlayerAccessory: UITabAccessory?
     private weak var presentedPlayer: PlayerViewController?
     private var activePiPPlayer: PlayerViewController?
 
+    override var selectedTab: UITab? {
+        didSet {
+            if isViewLoaded {
+                updateMiniPlayerVisibility()
+            }
+        }
+    }
+
     init(environment: AppEnvironment) {
         self.environment = environment
         self.libraryViewController = LibraryViewController(environment: environment)
+        self.collectionsViewController = CollectionsViewController()
         self.searchViewController = SearchViewController(environment: environment)
         super.init(nibName: nil, bundle: nil)
     }
@@ -27,9 +39,11 @@ final class RootTabBarController: UITabBarController {
         view.backgroundColor = ThemeColors.background
         view.tintColor = ThemeColors.primaryInk
 
+        delegate = self
         wireCallbacks()
 
         let libraryNav = UINavigationController(rootViewController: libraryViewController)
+        let collectionsNav = UINavigationController(rootViewController: collectionsViewController)
         let searchNav = UINavigationController(rootViewController: searchViewController)
 
         let libTab = UITab(
@@ -39,8 +53,18 @@ final class RootTabBarController: UITabBarController {
         ) { _ in libraryNav }
         self.libraryTab = libTab
 
+        let collTab = UITab(
+            title: "Collections",
+            image: UIImage(systemName: "square.grid.2x2"),
+            identifier: "collections"
+        ) { _ in collectionsNav }
+        self.collectionsTab = collTab
+
         let searchTab = UISearchTab { _ in searchNav }
-        tabs = [libTab, searchTab]
+        searchTab.automaticallyActivatesSearch = true
+        self.searchTab = searchTab
+
+        tabs = [libTab, collTab, searchTab]
         selectedTab = libTab
 
         Task { @MainActor [weak self] in
@@ -62,16 +86,22 @@ final class RootTabBarController: UITabBarController {
             if !item.isVideo {
                 activePiPPlayer?.stopPictureInPictureIfNeeded()
             }
+        } else {
+            activePiPPlayer?.stopPictureInPictureIfNeeded()
+        }
+        updateMiniPlayerVisibility()
+    }
+
+    private func updateMiniPlayerVisibility() {
+        let shouldShow = environment.playbackController.currentItem != nil && selectedTab !== searchTab
+        if shouldShow {
             if bottomAccessory == nil {
                 let accessory = miniPlayerAccessory ?? UITabAccessory(contentView: miniPlayerView)
                 miniPlayerAccessory = accessory
                 setBottomAccessory(accessory, animated: view.window != nil)
             }
-        } else {
-            activePiPPlayer?.stopPictureInPictureIfNeeded()
-            if bottomAccessory != nil {
-                setBottomAccessory(nil, animated: view.window != nil)
-            }
+        } else if bottomAccessory != nil {
+            setBottomAccessory(nil, animated: view.window != nil)
         }
     }
 
@@ -251,6 +281,15 @@ final class RootTabBarController: UITabBarController {
     }
 
     func showToast(_ message: String) {
+        if selectedTab === searchTab {
+            ToastView.show(
+                message: message,
+                in: view,
+                above: view.keyboardLayoutGuide.topAnchor,
+                bottomOffset: 14
+            )
+            return
+        }
         let extraOffset: CGFloat = bottomAccessory != nil ? 76 : 14
         ToastView.show(
             message: message,
@@ -258,5 +297,15 @@ final class RootTabBarController: UITabBarController {
             above: tabBar.topAnchor,
             bottomOffset: extraOffset
         )
+    }
+}
+
+extension RootTabBarController: UITabBarControllerDelegate {
+    func tabBarController(
+        _ tabBarController: UITabBarController,
+        didSelectTab selectedTab: UITab,
+        previousTab: UITab?
+    ) {
+        updateMiniPlayerVisibility()
     }
 }
