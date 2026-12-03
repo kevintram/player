@@ -276,4 +276,37 @@ struct LibrarySyncTests {
         let items = try context.fetch(FetchDescriptor<MediaItem>())
         #expect(items.count == 1)
     }
+
+    @Test
+    func localFileStoreListsSubfoldersSkipsInboxAndSymlinksWithoutDroppingSiblings() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("player-list-test-\(UUID().uuidString)", isDirectory: true)
+        let docs = tempRoot.appendingPathComponent("Documents", isDirectory: true)
+        let sub = docs.appendingPathComponent("Sub", isDirectory: true)
+        let nested = sub.appendingPathComponent("Nested", isDirectory: true)
+        let inbox = docs.appendingPathComponent("Inbox", isDirectory: true)
+        let art = tempRoot.appendingPathComponent("Artwork", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: art, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try Data("a".utf8).write(to: docs.appendingPathComponent("root.mp3"))
+        try Data("b".utf8).write(to: nested.appendingPathComponent("ep1.m4a"))
+        try Data("c".utf8).write(to: inbox.appendingPathComponent("handoff.mp3"))
+        // A symlink pointing at Documents/Inbox inside Sub/ must not cause sibling Nested/ to be skipped.
+        try FileManager.default.createSymbolicLink(
+            at: sub.appendingPathComponent("00_link_to_inbox"),
+            withDestinationURL: inbox
+        )
+
+        let store = try LocalFileStore(documentsURL: docs, artworkDirectoryURL: art, incomingDirectoryURL: nil)
+        let listed = try store.listFilesInDocuments()
+        #expect(listed == ["Sub/Nested/ep1.m4a", "root.mp3"])
+
+        #expect(LibrarySyncResult.empty.hasChanges == false)
+        #expect(LibrarySyncResult(addedIDs: [], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], purgedOrphans: true, failures: []).hasChanges == true)
+        #expect(LibrarySyncResult(addedIDs: [UUID()], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], failures: []).hasChanges == true)
+        #expect(LibrarySyncResult(addedIDs: [], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], failures: [ImportFailure(filename: "x.mkv", reason: .unsupportedFormat("MKV"))]).hasChanges == false)
+    }
 }

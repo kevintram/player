@@ -58,7 +58,8 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         let fm = FileManager.default
         guard fm.fileExists(atPath: documentsURL.path) else { return [] }
 
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isHiddenKey]
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isHiddenKey, .isSymbolicLinkKey]
+        let keySet = Set(keys)
         guard let enumerator = fm.enumerator(
             at: documentsURL,
             includingPropertiesForKeys: keys,
@@ -67,25 +68,46 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
             return []
         }
 
-        let basePath = documentsURL.path
-        let prefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        // Resolve canonical root prefix once (preserves `/private/var` on iOS/macOS to match FileManager.enumerator).
+        let canonicalBase = (try? documentsURL.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath) ?? documentsURL.path
+        let canonicalPrefix = canonicalBase.hasSuffix("/") ? canonicalBase : canonicalBase + "/"
+        let fallbackBase = documentsURL.path
+        let fallbackPrefix = fallbackBase.hasSuffix("/") ? fallbackBase : fallbackBase + "/"
         var results: [String] = []
 
         for case let fileURL as URL in enumerator {
-            let resolvedPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
-            // Skip iOS's Documents/Inbox directory used for Open-In handoffs so LibrarySync never races or resurrects deleted items.
-            if resolvedPath == prefix + "Inbox" || resolvedPath.hasPrefix(prefix + "Inbox/") {
-                enumerator.skipDescendants()
+            let values = try? fileURL.resourceValues(forKeys: keySet)
+            if values?.isSymbolicLink == true {
                 continue
             }
 
-            let values = try? fileURL.resourceValues(forKeys: Set(keys))
-            guard values?.isRegularFile == true, values?.isHidden != true else { continue }
-
-            if resolvedPath.hasPrefix(prefix) {
-                let relative = String(resolvedPath.dropFirst(prefix.count))
-                results.append(relative)
+            let path = fileURL.path
+            let relative: String
+            if path.hasPrefix(canonicalPrefix) {
+                relative = String(path.dropFirst(canonicalPrefix.count))
+            } else if path.hasPrefix(fallbackPrefix) {
+                relative = String(path.dropFirst(fallbackPrefix.count))
+            } else {
+                let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+                if resolved.hasPrefix(canonicalPrefix) {
+                    relative = String(resolved.dropFirst(canonicalPrefix.count))
+                } else if resolved.hasPrefix(fallbackPrefix) {
+                    relative = String(resolved.dropFirst(fallbackPrefix.count))
+                } else {
+                    continue
+                }
             }
+
+            // Skip iOS's Documents/Inbox directory used for Open-In handoffs so LibrarySync never races or resurrects deleted items.
+            if relative == "Inbox" || relative.hasPrefix("Inbox/") {
+                if values?.isDirectory == true {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+
+            guard values?.isRegularFile == true, values?.isHidden != true else { continue }
+            results.append(relative)
         }
 
         return results.sorted()

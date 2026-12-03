@@ -24,7 +24,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         self.environment = env
 
-        ImportCoordinator.cleanStalePhotoStagingDirectories()
+        let cleanupCutoff = Date()
+        Task.detached(priority: .utility) {
+            ImportCoordinator.cleanStalePhotoStagingDirectories(olderThan: cleanupCutoff)
+        }
 
         let root = RootTabBarController(environment: env)
         root.libraryViewController.onFirstLibraryRender = { [weak self] in
@@ -55,8 +58,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         Task { @MainActor [weak self] in
             await PerformanceSignposts.measureAsync(PerformanceSignposts.foregroundSync) {
                 let result = await env.librarySync.sync()
-                await env.libraryStore.reload()
-                await env.queueStore.reload()
+                if result.hasChanges {
+                    async let libraryReload: Void = env.libraryStore.reload()
+                    async let queueReload: Void = env.queueStore.reload()
+                    _ = await (libraryReload, queueReload)
+                }
                 self?.rootTabBarController?.handleSyncResult(result)
             }
         }

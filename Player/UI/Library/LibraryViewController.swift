@@ -46,10 +46,6 @@ final class LibraryViewController: UIViewController {
         setupCollectionView()
         setupEmptyStates()
         configureDataSource()
-
-        Task { @MainActor [weak self] in
-            await self?.environment.libraryStore.reload()
-        }
     }
 
     override func updateProperties() {

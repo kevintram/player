@@ -14,11 +14,17 @@ final class ImportCoordinator: NSObject {
         super.init()
     }
 
-    static func cleanStalePhotoStagingDirectories() {
+    nonisolated static func cleanStalePhotoStagingDirectories(olderThan cutoff: Date = Date()) {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory
-        guard let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
+        let keys: [URLResourceKey] = [.creationDateKey, .contentModificationDateKey]
+        guard let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: keys) else { return }
         for url in entries where url.lastPathComponent.hasPrefix("player-photos-") {
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            let timestamp = values?.contentModificationDate ?? values?.creationDate
+            if let timestamp, timestamp >= cutoff {
+                continue
+            }
             try? fm.removeItem(at: url)
         }
     }

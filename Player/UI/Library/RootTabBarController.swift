@@ -73,8 +73,9 @@ final class RootTabBarController: UITabBarController {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.environment.libraryStore.reload()
-            await self.environment.queueStore.reload()
+            async let libraryLoad: Void = self.environment.libraryStore.reload()
+            async let queueLoad: Void = self.environment.queueStore.reload()
+            _ = await (libraryLoad, queueLoad)
             self.environment.playbackController.restoreLastPlayedItem(from: self.environment.libraryStore.items)
         }
     }
@@ -310,28 +311,33 @@ final class RootTabBarController: UITabBarController {
         guard !fileURLs.isEmpty else { return }
         selectedTab = libraryTab
 
-        let docsPath = environment.fileStore.documentsURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let docsPrefix = docsPath.hasSuffix("/") ? docsPath : docsPath + "/"
-        let inboxPrefix = docsPrefix + "Inbox/"
-
-        var externalURLsToImport: [URL] = []
-        var inboxURLsToClean: [URL] = []
-        var alreadyInDocuments = false
-
-        for url in fileURLs {
-            let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
-            if resolved.hasPrefix(inboxPrefix) {
-                externalURLsToImport.append(url)
-                inboxURLsToClean.append(url)
-            } else if resolved.hasPrefix(docsPrefix) {
-                alreadyInDocuments = true
-            } else {
-                externalURLsToImport.append(url)
-            }
-        }
+        let documentsURL = environment.fileStore.documentsURL
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            let (externalURLsToImport, inboxURLsToClean, alreadyInDocuments) = await Task.detached(priority: .userInitiated) {
+                let docsPath = documentsURL.resolvingSymlinksInPath().standardizedFileURL.path
+                let docsPrefix = docsPath.hasSuffix("/") ? docsPath : docsPath + "/"
+                let inboxPrefix = docsPrefix + "Inbox/"
+
+                var external: [URL] = []
+                var inbox: [URL] = []
+                var inDocs = false
+
+                for url in fileURLs {
+                    let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+                    if resolved.hasPrefix(inboxPrefix) {
+                        external.append(url)
+                        inbox.append(url)
+                    } else if resolved.hasPrefix(docsPrefix) {
+                        inDocs = true
+                    } else {
+                        external.append(url)
+                    }
+                }
+                return (external, inbox, inDocs)
+            }.value
+
             var addedIDs: [UUID] = []
             var failures: [ImportFailure] = []
 
@@ -340,18 +346,28 @@ final class RootTabBarController: UITabBarController {
                 addedIDs.append(contentsOf: result.importedIDs)
                 failures.append(contentsOf: result.failures)
 
-                for inboxURL in inboxURLsToClean {
-                    try? FileManager.default.removeItem(at: inboxURL)
+                if !inboxURLsToClean.isEmpty {
+                    Task.detached(priority: .utility) {
+                        for inboxURL in inboxURLsToClean {
+                            try? FileManager.default.removeItem(at: inboxURL)
+                        }
+                    }
                 }
             }
 
+            var syncHadChanges = false
             if alreadyInDocuments {
                 let syncResult = await self.environment.librarySync.sync()
+                syncHadChanges = syncResult.hasChanges
                 addedIDs.append(contentsOf: syncResult.addedIDs)
                 failures.append(contentsOf: syncResult.failures)
             }
 
-            await self.environment.libraryStore.reload()
+            if !addedIDs.isEmpty || syncHadChanges {
+                async let libReload: Void = self.environment.libraryStore.reload()
+                async let queueReload: Void = self.environment.queueStore.reload()
+                _ = await (libReload, queueReload)
+            }
 
             if !addedIDs.isEmpty {
                 self.environment.libraryStore.highlightBriefly(addedIDs)

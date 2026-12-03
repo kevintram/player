@@ -143,6 +143,8 @@ final class LibraryStore {
     private var observerToken: (any NSObjectProtocol)?
     private var highlightTasks: [UUID: Task<Void, Never>] = [:]
     private var reloadGeneration: UInt64 = 0
+    private var inFlightReloadTask: Task<Void, Never>?
+    private var hasPendingReload = false
     private var activeReloadCount = 0
     private var patchesDuringReload: [UUID: PlaybackPatch] = [:]
     private var deletingIDs = Set<UUID>()
@@ -220,6 +222,26 @@ final class LibraryStore {
     }
 
     func reload() async {
+        if let existing = inFlightReloadTask {
+            hasPendingReload = true
+            await existing.value
+            if hasPendingReload {
+                hasPendingReload = false
+                await reload()
+            }
+            return
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performReloadPass()
+            self.inFlightReloadTask = nil
+        }
+        inFlightReloadTask = task
+        await task.value
+    }
+
+    private func performReloadPass() async {
         await PerformanceSignposts.measureAsync(PerformanceSignposts.libraryReload) {
             reloadGeneration &+= 1
             let generation = reloadGeneration

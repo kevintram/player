@@ -6,13 +6,35 @@ struct LibrarySyncResult: Equatable, Sendable {
     let incomingAddedIDs: [UUID]
     let renamedIDs: [UUID]
     let removedIDs: [UUID]
+    let purgedOrphans: Bool
     let failures: [ImportFailure]
+
+    init(
+        addedIDs: [UUID],
+        incomingAddedIDs: [UUID],
+        renamedIDs: [UUID],
+        removedIDs: [UUID],
+        purgedOrphans: Bool = false,
+        failures: [ImportFailure]
+    ) {
+        self.addedIDs = addedIDs
+        self.incomingAddedIDs = incomingAddedIDs
+        self.renamedIDs = renamedIDs
+        self.removedIDs = removedIDs
+        self.purgedOrphans = purgedOrphans
+        self.failures = failures
+    }
+
+    var hasChanges: Bool {
+        purgedOrphans || !addedIDs.isEmpty || !renamedIDs.isEmpty || !removedIDs.isEmpty
+    }
 
     static let empty = LibrarySyncResult(
         addedIDs: [],
         incomingAddedIDs: [],
         renamedIDs: [],
         removedIDs: [],
+        purgedOrphans: false,
         failures: []
     )
 }
@@ -134,8 +156,9 @@ actor LibrarySync {
             .filter { $0.importState != .ready && !activeImports.itemIDs.contains($0.id) }
             .map(\.id)
         if !orphanedPlaceholderIDs.isEmpty {
-            try? await dataActor.deleteItems(ids: orphanedPlaceholderIDs)
-            purgedOrphans = true
+            if (try? await dataActor.deleteItems(ids: orphanedPlaceholderIDs)) != nil {
+                purgedOrphans = true
+            }
         }
 
         let playableDiskPaths = allDiskPaths.filter {
@@ -268,6 +291,7 @@ actor LibrarySync {
             incomingAddedIDs: incomingAddedIDs,
             renamedIDs: renamedIDs,
             removedIDs: removedIDs,
+            purgedOrphans: purgedOrphans,
             failures: failures
         )
     }
