@@ -129,7 +129,7 @@ final class PlayerEndToEndUITests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
         XCTAssertTrue(preset15.waitForNonExistence(timeout: 4))
 
-        // 5. Open Up Next Sheet
+        // 5. Open Up Next Sheet (medium & expanded large detents)
         let upNextButton = app.buttons["Up Next"]
         XCTAssertTrue(upNextButton.waitForExistence(timeout: 3))
         upNextButton.tap()
@@ -139,8 +139,17 @@ final class PlayerEndToEndUITests: XCTestCase {
         sleep(1)
         capture("04_up_next")
 
-        // Dismiss Up Next half-sheet by tapping dimmed area above it
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22)).tap()
+        // Expand Up Next sheet to large detent and verify readability
+        let startDrag = upNextHeading.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let endDrag = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12))
+        startDrag.press(forDuration: 0.05, thenDragTo: endDrag)
+        sleep(1)
+        capture("04b_up_next_expanded")
+
+        // Dismiss expanded Up Next sheet by swiping down
+        let dismissStart = upNextHeading.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let dismissEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.92))
+        dismissStart.press(forDuration: 0.05, thenDragTo: dismissEnd)
         XCTAssertTrue(upNextHeading.waitForNonExistence(timeout: 4))
 
         // 6. Dismiss Player -> verify Library + Mini Player UITabAccessory

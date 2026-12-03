@@ -6,6 +6,7 @@ final class UpNextViewController: UIViewController {
     }
 
     private let environment: AppEnvironment
+    private let backdropScrimView = UIView()
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Section, UUID>!
     private let headerStack = UIStackView()
@@ -28,6 +29,7 @@ final class UpNextViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
+        setupBackdrop()
         setupHeader()
         setupCollectionView()
         setupEmptyState()
@@ -36,6 +38,33 @@ final class UpNextViewController: UIViewController {
         Task { @MainActor [weak self] in
             await self?.environment.queueStore.reload()
         }
+    }
+
+    private func setupBackdrop() {
+        backdropScrimView.backgroundColor = UIColor(red: 0.075, green: 0.075, blue: 0.086, alpha: 0.80)
+        backdropScrimView.isUserInteractionEnabled = false
+        backdropScrimView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(backdropScrimView)
+
+        NSLayoutConstraint.activate([
+            backdropScrimView.topAnchor.constraint(equalTo: view.topAnchor),
+            backdropScrimView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdropScrimView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            backdropScrimView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let windowHeight = view.window?.bounds.height ?? 0
+        let alpha: CGFloat
+        if windowHeight > 0 {
+            let progress = min(max((view.bounds.height - windowHeight * 0.56) / (windowHeight * 0.28), 0), 1)
+            alpha = 0.78 + progress * 0.08
+        } else {
+            alpha = 0.80
+        }
+        backdropScrimView.backgroundColor = UIColor(red: 0.075, green: 0.075, blue: 0.086, alpha: alpha)
     }
 
     override func updateProperties() {
@@ -256,7 +285,7 @@ private final class UpNextCell: UICollectionViewListCell {
             for: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         )
         subtitleLabel.adjustsFontForContentSizeCategory = true
-        subtitleLabel.textColor = ThemeColors.secondaryInk
+        subtitleLabel.textColor = UIColor.white.withAlphaComponent(0.72)
         subtitleLabel.numberOfLines = 1
 
         let stack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
