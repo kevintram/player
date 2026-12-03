@@ -48,7 +48,7 @@ final class UpNextViewController: UIViewController {
         return 0.82
     }
     private static var expandedScrimAlpha: CGFloat {
-        if #available(iOS 26.1, *) { return 0.66 }
+        if #available(iOS 26.1, *) { return 0.78 }
         return 0.88
     }
 
