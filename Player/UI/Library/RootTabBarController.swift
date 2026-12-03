@@ -8,6 +8,7 @@ final class RootTabBarController: UITabBarController {
     private let miniPlayerView = MiniPlayerAccessoryView()
     private var miniPlayerAccessory: UITabAccessory?
     private weak var presentedPlayer: PlayerViewController?
+    private var activePiPPlayer: PlayerViewController?
 
     init(environment: AppEnvironment) {
         self.environment = environment
@@ -58,13 +59,19 @@ final class RootTabBarController: UITabBarController {
 
         if let item {
             miniPlayerView.configure(item: item, isPlaying: isPlaying, loader: environment.artworkLoader)
+            if !item.isVideo {
+                activePiPPlayer?.stopPictureInPictureIfNeeded()
+            }
             if bottomAccessory == nil {
                 let accessory = miniPlayerAccessory ?? UITabAccessory(contentView: miniPlayerView)
                 miniPlayerAccessory = accessory
                 setBottomAccessory(accessory, animated: view.window != nil)
             }
-        } else if bottomAccessory != nil {
-            setBottomAccessory(nil, animated: view.window != nil)
+        } else {
+            activePiPPlayer?.stopPictureInPictureIfNeeded()
+            if bottomAccessory != nil {
+                setBottomAccessory(nil, animated: view.window != nil)
+            }
         }
     }
 
@@ -113,9 +120,39 @@ final class RootTabBarController: UITabBarController {
 
     func presentPlayer() {
         guard environment.playbackController.currentItem != nil else { return }
-        if presentedPlayer != nil { return }
+        if presentedPlayer?.presentingViewController != nil { return }
 
-        let playerVC = PlayerViewController(environment: environment)
+        let playerVC = activePiPPlayer ?? PlayerViewController(environment: environment)
+        playerVC.onPiPStateChanged = { [weak self] controller, isActive in
+            self?.activePiPPlayer = isActive ? controller : nil
+        }
+        playerVC.onRestoreFromPiP = { [weak self] controller, completion in
+            guard let self else {
+                completion(false)
+                return
+            }
+            if controller.presentingViewController != nil {
+                completion(true)
+                return
+            }
+            if self.presentedViewController != nil {
+                self.dismiss(animated: false) { [weak self] in
+                    guard let self, self.presentedViewController == nil else {
+                        completion(false)
+                        return
+                    }
+                    self.presentedPlayer = controller
+                    self.present(controller, animated: true) {
+                        completion(true)
+                    }
+                }
+                return
+            }
+            self.presentedPlayer = controller
+            self.present(controller, animated: true) {
+                completion(true)
+            }
+        }
         playerVC.modalPresentationStyle = .pageSheet
         if let sheet = playerVC.sheetPresentationController {
             sheet.detents = [.large()]
@@ -123,6 +160,14 @@ final class RootTabBarController: UITabBarController {
         }
         presentedPlayer = playerVC
         present(playerVC, animated: true)
+    }
+
+    func handleDidEnterBackground() {
+        (presentedPlayer ?? activePiPPlayer)?.handleDidEnterBackground()
+    }
+
+    func handleWillEnterForeground() {
+        (presentedPlayer ?? activePiPPlayer)?.handleWillEnterForeground()
     }
 
     func importExternalURLs(_ urls: [URL]) {

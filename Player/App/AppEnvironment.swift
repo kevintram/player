@@ -16,6 +16,8 @@ final class AppEnvironment {
     let artworkLoader: ArtworkLoader
     let libraryStore: LibraryStore
     let queueStore: QueueStore
+    let audioSession: any AudioSessionManaging
+    let nowPlaying: any NowPlayingManaging
     let playbackController: PlaybackController
     let importService: ImportService
     let librarySync: LibrarySync
@@ -25,7 +27,9 @@ final class AppEnvironment {
         fileStore: any FileStoreProtocol,
         mediaInspector: any MediaInspectorProtocol,
         clock: any ClockProtocol,
-        settings: SettingsStore
+        settings: SettingsStore,
+        audioSession: (any AudioSessionManaging)? = nil,
+        nowPlaying: (any NowPlayingManaging)? = nil
     ) {
         self.modelContainer = modelContainer
         self.fileStore = fileStore
@@ -49,6 +53,11 @@ final class AppEnvironment {
         let queueStore = QueueStore(dataActor: sharedDataActor)
         self.queueStore = queueStore
 
+        let resolvedAudioSession = audioSession ?? AudioSessionService()
+        let resolvedNowPlaying = nowPlaying ?? NowPlayingService(artworkLoader: artworkLoader)
+        self.audioSession = resolvedAudioSession
+        self.nowPlaying = resolvedNowPlaying
+
         let playbackController = PlaybackController(
             dataActor: sharedDataActor,
             fileStore: fileStore,
@@ -57,6 +66,35 @@ final class AppEnvironment {
             queueStore: queueStore
         )
         self.playbackController = playbackController
+
+        resolvedAudioSession.isCurrentlyPlaying = { [weak playbackController] in
+            playbackController?.wantsPlayback ?? false
+        }
+        resolvedAudioSession.onShouldPause = { [weak playbackController] in
+            playbackController?.pause()
+        }
+        resolvedAudioSession.onShouldResume = { [weak playbackController] in
+            playbackController?.play()
+        }
+
+        resolvedNowPlaying.bind(to: playbackController)
+
+        playbackController.onItemLoaded = { [weak resolvedAudioSession] isVideo in
+            resolvedAudioSession?.configureForMedia(isVideo: isVideo)
+        }
+        playbackController.onBeforePlay = { [weak resolvedAudioSession] isVideo in
+            resolvedAudioSession?.activateForPlayback(isVideo: isVideo)
+        }
+        playbackController.onPlaybackStateChanged = { [weak playbackController, weak resolvedNowPlaying] in
+            guard let playbackController else { return }
+            resolvedNowPlaying?.update(
+                item: playbackController.currentItem,
+                isPlaying: playbackController.isPlaying,
+                position: playbackController.position,
+                duration: playbackController.duration,
+                rate: playbackController.rate
+            )
+        }
 
         libraryStore.onItemDeleted = { [weak playbackController, weak queueStore] id in
             playbackController?.handleItemDeleted(id: id)

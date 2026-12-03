@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import UIKit
 
 final class PlayerViewController: UIViewController {
@@ -13,7 +15,15 @@ final class PlayerViewController: UIViewController {
     let mediaContainer = UIView()
     private let artworkShadowContainer = UIView()
     private let artworkTile = ArtworkTileView(cornerRadius: 24)
-    private var mediaAspectConstraint: NSLayoutConstraint?
+    private let videoView = VideoView()
+    private let pipButtonGlass = GlassFactory.makeGlassView(style: .clear, cornerRadius: 16, interactive: true)
+    private let pipButton = UIButton(type: .system)
+
+    private var audioPreferredWidthConstraint: NSLayoutConstraint?
+    private var audioMaxWidthConstraint: NSLayoutConstraint?
+    private var videoWidthConstraint: NSLayoutConstraint?
+    private var audioAspectConstraint: NSLayoutConstraint?
+    private var videoAspectConstraint: NSLayoutConstraint?
 
     private let titleLabel = UILabel()
     private let formatLabel = UILabel()
@@ -25,11 +35,21 @@ final class PlayerViewController: UIViewController {
     private let playPauseButton = UIButton(type: .system)
     private let skipForwardButton = UIButton(type: .system)
     let toolbarView = PlayerToolbarView()
+    private let routePickerView = AVRoutePickerView()
 
+    private var pipController: AVPictureInPictureController?
+    private var pipPossibleObservation: NSKeyValueObservation?
+    private var pipActiveObservation: NSKeyValueObservation?
+    private var isPiPStartingOrActive = false
     private var currentGlowArtworkFile: String?
     private var glowLoadTask: Task<Void, Never>?
     private var lastMenuState: (UUID, Bool)?
+    private var lastRenderedIsVideo: Bool?
+    private var isAppInBackground = false
     private var transportStack: UIStackView!
+
+    var onPiPStateChanged: ((PlayerViewController, Bool) -> Void)?
+    var onRestoreFromPiP: ((PlayerViewController, @escaping (Bool) -> Void) -> Void)?
 
     init(environment: AppEnvironment) {
         self.environment = environment
@@ -51,6 +71,22 @@ final class PlayerViewController: UIViewController {
         setupScrubber()
         setupTransport()
         setupToolbar()
+        setupPictureInPicture()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if !isAppInBackground && environment.playbackController.currentItem?.isVideo == true {
+            videoView.attach(player: environment.playbackController.player)
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Detach only after dismissal actually completes (not during cancelled swipe-down) and PiP isn't active.
+        if (isBeingDismissed || presentingViewController == nil) && !isPiPStartingOrActive {
+            videoView.detachPlayer()
+        }
     }
 
     override func updateProperties() {
@@ -72,6 +108,34 @@ final class PlayerViewController: UIViewController {
         render(item: item, isPlaying: isPlaying, position: position, duration: duration, rate: rate)
     }
 
+    // MARK: - Background / Foreground Video Handoff (KEV-928)
+
+    func handleDidEnterBackground() {
+        isAppInBackground = true
+        // Keep video playing as audio unless the user explicitly started PiP or AirPlay video is active.
+        let isExternalVideo = environment.playbackController.player.isExternalPlaybackActive
+        if !isPiPStartingOrActive && !isExternalVideo {
+            videoView.detachPlayer()
+        }
+    }
+
+    func handleWillEnterForeground() {
+        isAppInBackground = false
+        if (view.window != nil || isPiPStartingOrActive),
+           environment.playbackController.currentItem?.isVideo == true {
+            videoView.attach(player: environment.playbackController.player)
+        }
+    }
+
+    func stopPictureInPictureIfNeeded() {
+        if pipController?.isPictureInPictureActive == true {
+            pipController?.stopPictureInPicture()
+        } else if isPiPStartingOrActive {
+            isPiPStartingOrActive = false
+            onPiPStateChanged?(self, false)
+        }
+    }
+
     // MARK: - Setup
 
     private func setupAmbientGlow() {
@@ -85,7 +149,6 @@ final class PlayerViewController: UIViewController {
         glowBlurView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(glowBlurView)
 
-        // Mask the glow smoothly so it fades cleanly into the pure white/black lower canvas.
         let fadeMask = CAGradientLayer()
         fadeMask.colors = [
             UIColor.black.cgColor,
@@ -175,20 +238,49 @@ final class PlayerViewController: UIViewController {
         artworkTile.translatesAutoresizingMaskIntoConstraints = false
         artworkShadowContainer.addSubview(artworkTile)
 
-        let preferredWidth = mediaContainer.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -76)
-        preferredWidth.priority = .defaultHigh
-        let aspect = mediaContainer.heightAnchor.constraint(equalTo: mediaContainer.widthAnchor, multiplier: 1.0)
-        aspect.priority = UILayoutPriority(999)
-        mediaAspectConstraint = aspect
+        videoView.isHidden = true
+        videoView.translatesAutoresizingMaskIntoConstraints = false
+        mediaContainer.addSubview(videoView)
+
+        pipButtonGlass.isHidden = true
+        pipButtonGlass.translatesAutoresizingMaskIntoConstraints = false
+        videoView.addSubview(pipButtonGlass)
+
+        let pipConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        pipButton.setImage(UIImage(systemName: "pip.enter", withConfiguration: pipConfig), for: .normal)
+        pipButton.tintColor = .white
+        pipButton.accessibilityLabel = "Picture in Picture"
+        pipButton.addAction(UIAction { [weak self] _ in
+            self?.togglePictureInPicture()
+        }, for: .touchUpInside)
+        pipButton.translatesAutoresizingMaskIntoConstraints = false
+        pipButtonGlass.contentView.addSubview(pipButton)
+
+        let audioPreferredW = mediaContainer.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -76)
+        audioPreferredW.priority = .defaultHigh
+        let audioMaxW = mediaContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 320)
+        let audioAspect = mediaContainer.heightAnchor.constraint(equalTo: mediaContainer.widthAnchor, multiplier: 1.0)
+        audioAspect.priority = UILayoutPriority(999)
+
+        let videoW = mediaContainer.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -32)
+        videoW.priority = UILayoutPriority(999)
+        let videoAspect = mediaContainer.heightAnchor.constraint(equalTo: mediaContainer.widthAnchor, multiplier: 9.0 / 16.0)
+        videoAspect.priority = UILayoutPriority(999)
+
+        audioPreferredWidthConstraint = audioPreferredW
+        audioMaxWidthConstraint = audioMaxW
+        audioAspectConstraint = audioAspect
+        videoWidthConstraint = videoW
+        videoAspectConstraint = videoAspect
 
         NSLayoutConstraint.activate([
             mediaContainer.topAnchor.constraint(equalTo: dismissButtonGlass.bottomAnchor, constant: 20),
             mediaContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            preferredWidth,
-            mediaContainer.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
-            mediaContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
+            mediaContainer.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -32),
             mediaContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
-            aspect,
+            audioPreferredW,
+            audioMaxW,
+            audioAspect,
 
             artworkShadowContainer.topAnchor.constraint(equalTo: mediaContainer.topAnchor),
             artworkShadowContainer.leadingAnchor.constraint(equalTo: mediaContainer.leadingAnchor),
@@ -198,8 +290,69 @@ final class PlayerViewController: UIViewController {
             artworkTile.topAnchor.constraint(equalTo: artworkShadowContainer.topAnchor),
             artworkTile.leadingAnchor.constraint(equalTo: artworkShadowContainer.leadingAnchor),
             artworkTile.trailingAnchor.constraint(equalTo: artworkShadowContainer.trailingAnchor),
-            artworkTile.bottomAnchor.constraint(equalTo: artworkShadowContainer.bottomAnchor)
+            artworkTile.bottomAnchor.constraint(equalTo: artworkShadowContainer.bottomAnchor),
+
+            videoView.topAnchor.constraint(equalTo: mediaContainer.topAnchor),
+            videoView.leadingAnchor.constraint(equalTo: mediaContainer.leadingAnchor),
+            videoView.trailingAnchor.constraint(equalTo: mediaContainer.trailingAnchor),
+            videoView.bottomAnchor.constraint(equalTo: mediaContainer.bottomAnchor),
+
+            pipButtonGlass.topAnchor.constraint(equalTo: videoView.topAnchor, constant: 10),
+            pipButtonGlass.leadingAnchor.constraint(equalTo: videoView.leadingAnchor, constant: 10),
+            pipButtonGlass.widthAnchor.constraint(equalToConstant: 36),
+            pipButtonGlass.heightAnchor.constraint(equalToConstant: 32),
+
+            pipButton.topAnchor.constraint(equalTo: pipButtonGlass.contentView.topAnchor),
+            pipButton.leadingAnchor.constraint(equalTo: pipButtonGlass.contentView.leadingAnchor),
+            pipButton.trailingAnchor.constraint(equalTo: pipButtonGlass.contentView.trailingAnchor),
+            pipButton.bottomAnchor.constraint(equalTo: pipButtonGlass.contentView.bottomAnchor)
         ])
+    }
+
+    private func setupPictureInPicture() {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        let controller = AVPictureInPictureController(playerLayer: videoView.playerLayer)
+        controller?.canStartPictureInPictureAutomaticallyFromInline = false
+        controller?.delegate = self
+        self.pipController = controller
+
+        pipPossibleObservation = controller?.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.updatePiPButtonState()
+            }
+        }
+        pipActiveObservation = controller?.observe(\.isPictureInPictureActive, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.updatePiPButtonState()
+            }
+        }
+        updatePiPButtonState()
+    }
+
+    private func updatePiPButtonState() {
+        guard let pipController else {
+            pipButton.isEnabled = false
+            pipButtonGlass.alpha = 0.45
+            return
+        }
+        let isActive = pipController.isPictureInPictureActive
+        let canToggle = isActive || pipController.isPictureInPicturePossible
+        pipButton.isEnabled = canToggle
+        pipButtonGlass.alpha = canToggle ? 1.0 : 0.45
+        let pipConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        let symbol = isActive ? "pip.exit" : "pip.enter"
+        pipButton.setImage(UIImage(systemName: symbol, withConfiguration: pipConfig), for: .normal)
+        pipButton.accessibilityLabel = isActive ? "Exit Picture in Picture" : "Picture in Picture"
+    }
+
+    private func togglePictureInPicture() {
+        guard let pipController else { return }
+        if pipController.isPictureInPictureActive {
+            pipController.stopPictureInPicture()
+        } else if pipController.isPictureInPicturePossible {
+            isPiPStartingOrActive = true
+            pipController.startPictureInPicture()
+        }
     }
 
     private func setupTrackInfo() {
@@ -318,6 +471,10 @@ final class PlayerViewController: UIViewController {
         toolbarView.onUpNextTap = { [weak self] in
             self?.presentUpNextSheet()
         }
+        routePickerView.tintColor = ThemeColors.primaryInk
+        routePickerView.activeTintColor = .systemBlue
+        routePickerView.accessibilityLabel = "AirPlay"
+        toolbarView.installAirPlayPicker(routePickerView)
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(toolbarView)
 
@@ -338,12 +495,7 @@ final class PlayerViewController: UIViewController {
         duration: Double,
         rate: Double
     ) {
-        artworkTile.configure(
-            artworkFile: item.artworkFile,
-            isVideo: item.isVideo,
-            showsVideoBadge: false,
-            loader: environment.artworkLoader
-        )
+        updateMediaPresentation(isVideo: item.isVideo, artworkFile: item.artworkFile)
         updateAmbientGlow(for: item.artworkFile)
 
         titleLabel.text = item.title
@@ -363,6 +515,37 @@ final class PlayerViewController: UIViewController {
 
         toolbarView.setSpeed(rate)
         updateMoreMenu(for: item)
+    }
+
+    private func updateMediaPresentation(isVideo: Bool, artworkFile: String?) {
+        if lastRenderedIsVideo != isVideo {
+            lastRenderedIsVideo = isVideo
+            routePickerView.prioritizesVideoDevices = isVideo
+            artworkShadowContainer.isHidden = isVideo
+            videoView.isHidden = !isVideo
+            pipButtonGlass.isHidden = !(isVideo && AVPictureInPictureController.isPictureInPictureSupported())
+
+            audioPreferredWidthConstraint?.isActive = !isVideo
+            audioMaxWidthConstraint?.isActive = !isVideo
+            audioAspectConstraint?.isActive = !isVideo
+            videoWidthConstraint?.isActive = isVideo
+            videoAspectConstraint?.isActive = isVideo
+        }
+
+        if isVideo {
+            if !isAppInBackground {
+                videoView.attach(player: environment.playbackController.player)
+            }
+        } else {
+            stopPictureInPictureIfNeeded()
+            videoView.detachPlayer()
+            artworkTile.configure(
+                artworkFile: artworkFile,
+                isVideo: false,
+                showsVideoBadge: false,
+                loader: environment.artworkLoader
+            )
+        }
     }
 
     private func updateAmbientGlow(for artworkFile: String?) {
@@ -481,5 +664,57 @@ extension PlayerViewController: UIPopoverPresentationControllerDelegate {
 
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
         toolbarView.isSpeedActive = false
+    }
+}
+
+extension PlayerViewController: AVPictureInPictureControllerDelegate {
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        MainActor.assumeIsolated {
+            isPiPStartingOrActive = true
+            onPiPStateChanged?(self, true)
+            updatePiPButtonState()
+        }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: any Error
+    ) {
+        MainActor.assumeIsolated {
+            isPiPStartingOrActive = false
+            onPiPStateChanged?(self, false)
+            updatePiPButtonState()
+        }
+    }
+
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        MainActor.assumeIsolated {
+            isPiPStartingOrActive = false
+            onPiPStateChanged?(self, false)
+            updatePiPButtonState()
+            if !isAppInBackground && view.window != nil && environment.playbackController.currentItem?.isVideo == true {
+                videoView.attach(player: environment.playbackController.player)
+            } else if view.window == nil {
+                videoView.detachPlayer()
+            }
+        }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        nonisolated(unsafe) let completion = completionHandler
+        MainActor.assumeIsolated {
+            if let onRestoreFromPiP {
+                onRestoreFromPiP(self, completion)
+            } else {
+                completion(true)
+            }
+        }
     }
 }

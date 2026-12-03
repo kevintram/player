@@ -43,6 +43,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {
+        rootTabBarController?.handleWillEnterForeground()
         guard let env = environment else { return }
         Task { @MainActor [weak self] in
             let result = await env.librarySync.sync()
@@ -57,6 +58,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        rootTabBarController?.handleDidEnterBackground()
         environment?.playbackController.handleBackgroundTransition()
     }
 }

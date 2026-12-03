@@ -14,8 +14,15 @@ final class PlaybackController {
     private(set) var duration: Double = 0
     private(set) var rate: Double
 
-    var onBeforePlay: (@MainActor () -> Void)?
+    var onItemLoaded: (@MainActor (Bool) -> Void)?
+    var onBeforePlay: (@MainActor (Bool) -> Void)?
     var onPlaybackStateChanged: (@MainActor () -> Void)?
+
+    /// Tracks playback intent even if AVPlayer's `timeControlStatus` flips to `.paused`
+    /// just before `AVAudioSession.interruptionNotification` arrives.
+    var wantsPlayback: Bool {
+        isPlaying || wantsAutoplay
+    }
 
     private let dataActor: LibraryDataActor
     private let fileStore: any FileStoreProtocol
@@ -52,6 +59,7 @@ final class PlaybackController {
 
         self.player.defaultRate = Float(self.rate)
         self.player.actionAtItemEnd = .pause
+        self.player.allowsExternalPlayback = true
         setupObservers()
     }
 
@@ -104,6 +112,7 @@ final class PlaybackController {
 
         player.defaultRate = Float(rate)
         player.replaceCurrentItem(with: playerItem)
+        onItemLoaded?(item.isVideo)
 
         if startPosition > 0 {
             isSeeking = true
@@ -145,7 +154,7 @@ final class PlaybackController {
     func play() {
         guard let item = currentItem else { return }
         wantsAutoplay = true
-        onBeforePlay?()
+        onBeforePlay?(item.isVideo)
         // If current item was marked played / parked at EOF, seek to zero before starting.
         if item.isPlayed && position <= 0 {
             player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -158,6 +167,7 @@ final class PlaybackController {
 
     func pause() {
         wantsAutoplay = false
+        syncPositionFromPlayer()
         player.pause()
         isPlaying = false
         persistCurrentPosition(force: true)
@@ -255,16 +265,20 @@ final class PlaybackController {
         isSeeking = true
 
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        onPlaybackStateChanged?()
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
                 guard let self,
-                      finished,
                       self.activeLoadToken == loadToken,
                       self.activeSeekToken == seekToken else {
                     return
                 }
                 self.isSeeking = false
-                self.persistCurrentPosition(force: true)
+                if finished {
+                    self.persistCurrentPosition(force: true)
+                } else {
+                    self.syncPositionFromPlayer()
+                }
                 self.onPlaybackStateChanged?()
             }
         }
@@ -294,17 +308,21 @@ final class PlaybackController {
         isSeeking = true
 
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        onPlaybackStateChanged?()
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
                 guard let self,
-                      finished,
                       self.activeLoadToken == loadToken,
                       self.activeSeekToken == seekToken else {
                     return
                 }
                 self.isScrubbing = false
                 self.isSeeking = false
-                self.persistCurrentPosition(force: true)
+                if finished {
+                    self.persistCurrentPosition(force: true)
+                } else {
+                    self.syncPositionFromPlayer()
+                }
                 self.onPlaybackStateChanged?()
             }
         }
@@ -313,6 +331,7 @@ final class PlaybackController {
     // MARK: - Speed
 
     func setSpeed(_ newSpeed: Double) {
+        syncPositionFromPlayer()
         let clamped = SettingsStore.clampSpeed(newSpeed)
         rate = clamped
         settings.playbackSpeed = clamped
@@ -455,9 +474,14 @@ final class PlaybackController {
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let nowPlaying = (player.timeControlStatus == .playing)
-                if self.isPlaying != nowPlaying && player.timeControlStatus != .waitingToPlayAtSpecifiedRate {
-                    self.isPlaying = nowPlaying
+                let status = player.timeControlStatus
+                if status == .playing {
+                    self.isPlaying = true
+                    self.syncPositionFromPlayer()
+                    self.onPlaybackStateChanged?()
+                } else if status == .paused && self.isPlaying {
+                    self.isPlaying = false
+                    self.syncPositionFromPlayer()
                     self.onPlaybackStateChanged?()
                 }
             }
@@ -467,20 +491,38 @@ final class PlaybackController {
     private func handlePeriodicTime(_ time: CMTime) {
         guard currentItem != nil else { return }
 
+        var durationChanged = false
         if let playerItem = player.currentItem {
             let itemDuration = CMTimeGetSeconds(playerItem.duration)
             if itemDuration.isFinite && itemDuration > 0 && abs(itemDuration - duration) > 0.25 {
                 duration = itemDuration
+                durationChanged = true
             }
         }
 
-        guard !isScrubbing && !isSeeking else { return }
+        guard !isScrubbing && !isSeeking else {
+            if durationChanged {
+                onPlaybackStateChanged?()
+            }
+            return
+        }
         let seconds = CMTimeGetSeconds(time)
         if seconds.isFinite && seconds >= 0 {
             position = clampPosition(seconds)
             if isPlaying {
                 persistCurrentPosition(force: false)
             }
+        }
+        if durationChanged {
+            onPlaybackStateChanged?()
+        }
+    }
+
+    private func syncPositionFromPlayer() {
+        guard currentItem != nil, !isScrubbing, !isSeeking else { return }
+        let seconds = CMTimeGetSeconds(player.currentTime())
+        if seconds.isFinite && seconds >= 0 {
+            position = clampPosition(seconds)
         }
     }
 

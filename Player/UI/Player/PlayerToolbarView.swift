@@ -107,11 +107,12 @@ final class PlayerToolbarView: UIView {
         }
         pickerView.translatesAutoresizingMaskIntoConstraints = false
         airPlayContainer.addSubview(pickerView)
+        // Keep AVRoutePickerView square & centered so its internal AirPlay glyph never stretches.
         NSLayoutConstraint.activate([
-            pickerView.topAnchor.constraint(equalTo: airPlayContainer.topAnchor),
-            pickerView.leadingAnchor.constraint(equalTo: airPlayContainer.leadingAnchor),
-            pickerView.trailingAnchor.constraint(equalTo: airPlayContainer.trailingAnchor),
-            pickerView.bottomAnchor.constraint(equalTo: airPlayContainer.bottomAnchor)
+            pickerView.centerXAnchor.constraint(equalTo: airPlayContainer.centerXAnchor),
+            pickerView.centerYAnchor.constraint(equalTo: airPlayContainer.centerYAnchor),
+            pickerView.widthAnchor.constraint(equalToConstant: 44),
+            pickerView.heightAnchor.constraint(equalToConstant: 44)
         ])
     }
 
