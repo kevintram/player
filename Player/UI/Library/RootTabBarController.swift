@@ -226,7 +226,10 @@ final class RootTabBarController: UITabBarController {
 
     func presentPlayer() {
         guard environment.playbackController.currentItem != nil else { return }
-        if presentedPlayer?.presentingViewController != nil { return }
+        guard presentedPlayer?.presentingViewController == nil,
+              presentedViewController == nil,
+              view.window != nil else { return }
+        let openState = PerformanceSignposts.begin(PerformanceSignposts.playerOpen)
 
         let playerVC = activePiPPlayer ?? PlayerViewController(environment: environment)
         playerVC.onPiPStateChanged = { [weak self] controller, isActive in
@@ -277,7 +280,9 @@ final class RootTabBarController: UITabBarController {
             return self.miniPlayerView
         }
         presentedPlayer = playerVC
-        present(playerVC, animated: true)
+        present(playerVC, animated: true) {
+            PerformanceSignposts.end(PerformanceSignposts.playerOpen, openState)
+        }
     }
 
     func handleDidEnterBackground() {

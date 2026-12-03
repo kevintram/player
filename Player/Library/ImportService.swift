@@ -129,6 +129,12 @@ actor ImportService {
         guard !urls.isEmpty else {
             return ImportBatchResult(importedIDs: [], skippedDuplicates: 0, failures: [])
         }
+        return await PerformanceSignposts.measureAsync(PerformanceSignposts.batchImport) {
+            await performImportFiles(urls: urls)
+        }
+    }
+
+    private func performImportFiles(urls: [URL]) async -> ImportBatchResult {
 
         let persistedFingerprints: Set<String>
         do {

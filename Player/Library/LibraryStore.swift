@@ -118,6 +118,7 @@ enum LibraryFilter: Int, CaseIterable, Sendable {
 @Observable
 final class LibraryStore {
     private(set) var items: [MediaItemRecord] = []
+    private(set) var hasCompletedInitialLoad: Bool = false
     var filter: LibraryFilter = .all
     private(set) var highlightedIDs: Set<UUID> = []
 
@@ -189,24 +190,31 @@ final class LibraryStore {
     }
 
     func items(matching query: String) -> [MediaItemRecord] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return items.filter { $0.importState == .ready }
-        }
-        let normalizedQuery = Self.normalizeForSearch(trimmed)
-        return items.filter { item in
-            guard item.importState == .ready else { return false }
-            return Self.normalizeForSearch(item.title).contains(normalizedQuery)
+        PerformanceSignposts.measure(PerformanceSignposts.searchQuery) {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return items.filter { $0.importState == .ready }
+            }
+            let normalizedQuery = Self.normalizeForSearch(trimmed)
+            return items.filter { item in
+                guard item.importState == .ready else { return false }
+                return Self.normalizeForSearch(item.title).contains(normalizedQuery)
+            }
         }
     }
 
     func reload() async {
-        reloadGeneration &+= 1
-        let generation = reloadGeneration
-        guard let records = try? await dataActor.fetchAllLibraryRecords() else { return }
-        guard generation == reloadGeneration else { return }
-        if items != records {
-            items = records
+        await PerformanceSignposts.measureAsync(PerformanceSignposts.libraryReload) {
+            reloadGeneration &+= 1
+            let generation = reloadGeneration
+            guard let records = try? await dataActor.fetchAllLibraryRecords() else { return }
+            guard generation == reloadGeneration else { return }
+            if items != records {
+                items = records
+            }
+            if !hasCompletedInitialLoad {
+                hasCompletedInitialLoad = true
+            }
         }
     }
 

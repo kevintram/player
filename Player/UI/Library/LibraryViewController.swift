@@ -22,6 +22,8 @@ final class LibraryViewController: UIViewController {
     var onSelectItem: ((MediaItemRecord) -> Void)?
     var onPlayNext: ((MediaItemRecord) -> Void)?
     var onPlayLast: ((MediaItemRecord) -> Void)?
+    var onFirstLibraryRender: (() -> Void)?
+    private var hasReportedFirstRender = false
 
     init(environment: AppEnvironment) {
         self.environment = environment
@@ -244,6 +246,11 @@ final class LibraryViewController: UIViewController {
         let structureChanged = (visibleIDs != currentSnapshotIDs)
             || (isCompletelyEmpty != dataSource.snapshot().sectionIdentifiers.isEmpty)
 
+        let shouldReportFirstRender = !hasReportedFirstRender && environment.libraryStore.hasCompletedInitialLoad
+        if shouldReportFirstRender {
+            hasReportedFirstRender = true
+        }
+
         if structureChanged || !changedIDs.isEmpty {
             var snapshot = NSDiffableDataSourceSnapshot<Section, UUID>()
             if !isCompletelyEmpty {
@@ -254,7 +261,15 @@ final class LibraryViewController: UIViewController {
                     snapshot.reconfigureItems(idsToReconfigure)
                 }
             }
-            dataSource.apply(snapshot, animatingDifferences: view.window != nil && structureChanged)
+            dataSource.apply(snapshot, animatingDifferences: view.window != nil && structureChanged && !shouldReportFirstRender) { [weak self] in
+                if shouldReportFirstRender {
+                    self?.onFirstLibraryRender?()
+                    self?.onFirstLibraryRender = nil
+                }
+            }
+        } else if shouldReportFirstRender {
+            onFirstLibraryRender?()
+            onFirstLibraryRender = nil
         }
 
         lastRenderedRecords = newRenderedRecords

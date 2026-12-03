@@ -1,9 +1,11 @@
+import os
 import UIKit
 
 final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private(set) var environment: AppEnvironment?
     private var rootTabBarController: RootTabBarController?
+    private var coldLaunchSignpost: OSSignpostIntervalState?
 
     func scene(
         _ scene: UIScene,
@@ -11,6 +13,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         options connectionOptions: UIScene.ConnectionOptions
     ) {
         guard let windowScene = scene as? UIWindowScene else { return }
+        endColdLaunchSignpostIfNeeded()
+        coldLaunchSignpost = PerformanceSignposts.begin(PerformanceSignposts.coldLaunchTTI)
 
         let env: AppEnvironment
         do {
@@ -23,6 +27,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         ImportCoordinator.cleanStalePhotoStagingDirectories()
 
         let root = RootTabBarController(environment: env)
+        root.libraryViewController.onFirstLibraryRender = { [weak self] in
+            self?.endColdLaunchSignpostIfNeeded()
+        }
         self.rootTabBarController = root
 
         let window = UIWindow(windowScene: windowScene)
@@ -46,10 +53,23 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         rootTabBarController?.handleWillEnterForeground()
         guard let env = environment else { return }
         Task { @MainActor [weak self] in
-            let result = await env.librarySync.sync()
-            await env.libraryStore.reload()
-            await env.queueStore.reload()
-            self?.rootTabBarController?.handleSyncResult(result)
+            await PerformanceSignposts.measureAsync(PerformanceSignposts.foregroundSync) {
+                let result = await env.librarySync.sync()
+                await env.libraryStore.reload()
+                await env.queueStore.reload()
+                self?.rootTabBarController?.handleSyncResult(result)
+            }
+        }
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        endColdLaunchSignpostIfNeeded()
+    }
+
+    private func endColdLaunchSignpostIfNeeded() {
+        if let state = coldLaunchSignpost {
+            PerformanceSignposts.end(PerformanceSignposts.coldLaunchTTI, state)
+            coldLaunchSignpost = nil
         }
     }
 

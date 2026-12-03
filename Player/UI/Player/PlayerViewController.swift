@@ -586,7 +586,7 @@ final class PlayerViewController: UIViewController {
         }
     }
 
-    private struct RenderedBackdrop: Sendable {
+    struct RenderedBackdrop: Sendable {
         let image: UIImage
         let luminance: CGFloat
     }
@@ -646,49 +646,51 @@ final class PlayerViewController: UIViewController {
         }
     }
 
-    private nonisolated static func makeBackdrop(from image: UIImage) -> RenderedBackdrop? {
-        guard let ciImage = CIImage(image: image) else { return nil }
-        let extent = ciImage.extent
-        guard extent.width > 0, extent.height > 0 else { return nil }
+    nonisolated static func makeBackdrop(from image: UIImage) -> RenderedBackdrop? {
+        PerformanceSignposts.measure(PerformanceSignposts.backdropRender) {
+            guard let ciImage = CIImage(image: image) else { return nil }
+            let extent = ciImage.extent
+            guard extent.width > 0, extent.height > 0 else { return nil }
 
-        // Measure average relative luminance so the dark scrim adapts cleanly to bright vs dark art.
-        let luminance = averageLuminance(of: ciImage)
+            // Measure average relative luminance so the dark scrim adapts cleanly to bright vs dark art.
+            let luminance = averageLuminance(of: ciImage)
 
-        // Downsample, gently enrich saturation, and heavily Gaussian-blur to create an
-        // Apple Podcasts-style full-bleed color wash from the artwork.
-        let targetSide: CGFloat = 96
-        let scale = min(targetSide / extent.width, targetSide / extent.height, 1.0)
-        let scaled = ciImage
-            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            .clampedToExtent()
+            // Downsample, gently enrich saturation, and heavily Gaussian-blur to create an
+            // Apple Podcasts-style full-bleed color wash from the artwork.
+            let targetSide: CGFloat = 96
+            let scale = min(targetSide / extent.width, targetSide / extent.height, 1.0)
+            let scaled = ciImage
+                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                .clampedToExtent()
 
-        let colorAdjusted: CIImage
-        if let controls = CIFilter(name: "CIColorControls") {
-            controls.setValue(scaled, forKey: kCIInputImageKey)
-            controls.setValue(1.32, forKey: kCIInputSaturationKey)
-            controls.setValue(-0.04, forKey: kCIInputBrightnessKey)
-            controls.setValue(1.06, forKey: kCIInputContrastKey)
-            colorAdjusted = controls.outputImage ?? scaled
-        } else {
-            colorAdjusted = scaled
+            let colorAdjusted: CIImage
+            if let controls = CIFilter(name: "CIColorControls") {
+                controls.setValue(scaled, forKey: kCIInputImageKey)
+                controls.setValue(1.32, forKey: kCIInputSaturationKey)
+                controls.setValue(-0.04, forKey: kCIInputBrightnessKey)
+                controls.setValue(1.06, forKey: kCIInputContrastKey)
+                colorAdjusted = controls.outputImage ?? scaled
+            } else {
+                colorAdjusted = scaled
+            }
+
+            let blur = CIFilter(name: "CIGaussianBlur")
+            blur?.setValue(colorAdjusted, forKey: kCIInputImageKey)
+            blur?.setValue(24.0, forKey: kCIInputRadiusKey)
+
+            let cropRect = CGRect(
+                x: 0,
+                y: 0,
+                width: max(1, floor(extent.width * scale)),
+                height: max(1, floor(extent.height * scale))
+            ).integral
+            guard let output = blur?.outputImage?.cropped(to: cropRect),
+                  let rendered = ambientCIContext.createCGImage(output, from: cropRect) else {
+                return nil
+            }
+            let uiImage = UIImage(cgImage: rendered, scale: 1, orientation: image.imageOrientation)
+            return RenderedBackdrop(image: uiImage, luminance: luminance)
         }
-
-        let blur = CIFilter(name: "CIGaussianBlur")
-        blur?.setValue(colorAdjusted, forKey: kCIInputImageKey)
-        blur?.setValue(24.0, forKey: kCIInputRadiusKey)
-
-        let cropRect = CGRect(
-            x: 0,
-            y: 0,
-            width: max(1, floor(extent.width * scale)),
-            height: max(1, floor(extent.height * scale))
-        ).integral
-        guard let output = blur?.outputImage?.cropped(to: cropRect),
-              let rendered = ambientCIContext.createCGImage(output, from: cropRect) else {
-            return nil
-        }
-        let uiImage = UIImage(cgImage: rendered, scale: 1, orientation: image.imageOrientation)
-        return RenderedBackdrop(image: uiImage, luminance: luminance)
     }
 
     private nonisolated static func averageLuminance(of ciImage: CIImage) -> CGFloat {

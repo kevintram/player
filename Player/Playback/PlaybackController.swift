@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import os
 import UIKit
 
 @MainActor
@@ -41,6 +42,8 @@ final class PlaybackController {
     private var activeSeekToken: UInt64 = 0
     private var activePlayToken: UInt64 = 0
     private var pendingPersistTask: Task<Void, Never>?
+    private var tapToPlaySignpost: OSSignpostIntervalState?
+    private var seekSignpost: OSSignpostIntervalState?
 
     init(
         dataActor: LibraryDataActor,
@@ -65,6 +68,8 @@ final class PlaybackController {
     }
 
     isolated deinit {
+        endTapToPlaySignpostIfNeeded()
+        endSeekSignpostIfNeeded()
         if let timeObserverToken {
             player.removeTimeObserver(timeObserverToken)
         }
@@ -92,6 +97,11 @@ final class PlaybackController {
         activeLoadToken &+= 1
         activeSeekToken &+= 1
         activePlayToken &+= 1
+        endTapToPlaySignpostIfNeeded()
+        endSeekSignpostIfNeeded()
+        if autoplay {
+            tapToPlaySignpost = PerformanceSignposts.begin(PerformanceSignposts.tapToPlay)
+        }
         let loadToken = activeLoadToken
         let seekToken = activeSeekToken
 
@@ -155,6 +165,9 @@ final class PlaybackController {
 
     func play() {
         guard let item = currentItem else { return }
+        if tapToPlaySignpost == nil && player.timeControlStatus != .playing {
+            tapToPlaySignpost = PerformanceSignposts.begin(PerformanceSignposts.tapToPlay)
+        }
         wantsAutoplay = true
         activePlayToken &+= 1
         let loadToken = activeLoadToken
@@ -170,6 +183,7 @@ final class PlaybackController {
                 return
             }
             guard activated else {
+                self.endTapToPlaySignpostIfNeeded()
                 self.wantsAutoplay = false
                 self.isPlaying = false
                 self.onPlaybackStateChanged?()
@@ -233,6 +247,7 @@ final class PlaybackController {
 
     func pause() {
         activePlayToken &+= 1
+        endTapToPlaySignpostIfNeeded()
         wantsAutoplay = false
         syncPositionFromPlayer()
         player.pause()
@@ -253,6 +268,8 @@ final class PlaybackController {
         activeLoadToken &+= 1
         activeSeekToken &+= 1
         activePlayToken &+= 1
+        endTapToPlaySignpostIfNeeded()
+        endSeekSignpostIfNeeded()
         wantsAutoplay = false
         isScrubbing = false
         isSeeking = false
@@ -273,6 +290,7 @@ final class PlaybackController {
         let loadToken = activeLoadToken
 
         if isPlayed {
+            endTapToPlaySignpostIfNeeded()
             wantsAutoplay = false
             player.pause()
             isPlaying = false
@@ -327,6 +345,8 @@ final class PlaybackController {
         isSeeking = true
 
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        endSeekSignpostIfNeeded()
+        seekSignpost = PerformanceSignposts.begin(PerformanceSignposts.playbackSeek)
         onPlaybackStateChanged?()
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
@@ -335,6 +355,7 @@ final class PlaybackController {
                       self.activeSeekToken == seekToken else {
                     return
                 }
+                self.endSeekSignpostIfNeeded()
                 self.isSeeking = false
                 if finished {
                     self.persistCurrentPosition(force: true)
@@ -349,6 +370,7 @@ final class PlaybackController {
     func beginScrubbing() {
         isScrubbing = true
         activeSeekToken &+= 1
+        endSeekSignpostIfNeeded()
         isSeeking = false
     }
 
@@ -370,6 +392,8 @@ final class PlaybackController {
         isSeeking = true
 
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        endSeekSignpostIfNeeded()
+        seekSignpost = PerformanceSignposts.begin(PerformanceSignposts.playbackSeek)
         onPlaybackStateChanged?()
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
             Task { @MainActor [weak self] in
@@ -378,6 +402,7 @@ final class PlaybackController {
                       self.activeSeekToken == seekToken else {
                     return
                 }
+                self.endSeekSignpostIfNeeded()
                 self.isScrubbing = false
                 self.isSeeking = false
                 if finished {
@@ -443,6 +468,8 @@ final class PlaybackController {
         guard let finished = currentItem else { return }
         let loadToken = activeLoadToken
 
+        endTapToPlaySignpostIfNeeded()
+        endSeekSignpostIfNeeded()
         wantsAutoplay = false
         isPlaying = false
         position = 0
@@ -511,6 +538,7 @@ final class PlaybackController {
                 guard let self else { return }
                 let status = player.timeControlStatus
                 if status == .playing {
+                    self.endTapToPlaySignpostIfNeeded()
                     self.isPlaying = true
                     self.syncPositionFromPlayer()
                     self.onPlaybackStateChanged?()
@@ -558,6 +586,20 @@ final class PlaybackController {
         let seconds = CMTimeGetSeconds(player.currentTime())
         if seconds.isFinite && seconds >= 0 {
             position = clampPosition(seconds)
+        }
+    }
+
+    private func endTapToPlaySignpostIfNeeded() {
+        if let state = tapToPlaySignpost {
+            PerformanceSignposts.end(PerformanceSignposts.tapToPlay, state)
+            tapToPlaySignpost = nil
+        }
+    }
+
+    private func endSeekSignpostIfNeeded() {
+        if let state = seekSignpost {
+            PerformanceSignposts.end(PerformanceSignposts.playbackSeek, state)
+            seekSignpost = nil
         }
     }
 
