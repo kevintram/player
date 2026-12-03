@@ -1,0 +1,294 @@
+import UIKit
+
+final class UpNextViewController: UIViewController {
+    private enum Section: Int {
+        case queue
+    }
+
+    private let environment: AppEnvironment
+    private var collectionView: UICollectionView!
+    private var dataSource: UICollectionViewDiffableDataSource<Section, UUID>!
+    private let headerStack = UIStackView()
+    private let clearButton = UIButton(type: .system)
+    private let emptyLabel = UILabel()
+    private var lastRenderedEntries: [UUID: QueueItemRecord] = [:]
+
+    var onSelectEntry: ((QueueItemRecord) -> Void)?
+
+    init(environment: AppEnvironment) {
+        self.environment = environment
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        setupHeader()
+        setupCollectionView()
+        setupEmptyState()
+        configureDataSource()
+
+        Task { @MainActor [weak self] in
+            await self?.environment.queueStore.reload()
+        }
+    }
+
+    override func updateProperties() {
+        super.updateProperties()
+        let entries = environment.queueStore.entries
+        applyEntries(entries)
+    }
+
+    private func setupHeader() {
+        let titleLabel = UILabel()
+        titleLabel.text = "Up Next"
+        titleLabel.font = UIFontMetrics(forTextStyle: .title2).scaledFont(
+            for: .systemFont(ofSize: 22, weight: .bold)
+        )
+        titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.textColor = ThemeColors.primaryInk
+
+        var clearConfig = UIButton.Configuration.filled()
+        clearConfig.title = "Clear"
+        clearConfig.cornerStyle = .capsule
+        clearConfig.baseBackgroundColor = UIColor.tertiarySystemFill
+        clearConfig.baseForegroundColor = ThemeColors.primaryInk
+        clearConfig.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 14, bottom: 7, trailing: 14)
+        clearConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 14, weight: .semibold)
+            return out
+        }
+        clearButton.configuration = clearConfig
+        clearButton.addAction(UIAction { [weak self] _ in
+            Task { @MainActor in
+                await self?.environment.queueStore.clear()
+            }
+        }, for: .touchUpInside)
+
+        headerStack.addArrangedSubview(titleLabel)
+        headerStack.addArrangedSubview(clearButton)
+        headerStack.axis = .horizontal
+        headerStack.alignment = .center
+        headerStack.distribution = .equalSpacing
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(headerStack)
+
+        NSLayoutConstraint.activate([
+            headerStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 20),
+            headerStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            headerStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20)
+        ])
+    }
+
+    private func setupCollectionView() {
+        var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
+        listConfig.backgroundColor = .clear
+        listConfig.showsSeparators = true
+        listConfig.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
+            guard let self,
+                  let entryID = self.dataSource.itemIdentifier(for: indexPath) else {
+                return nil
+            }
+            let removeAction = UIContextualAction(style: .destructive, title: "Remove") { [weak self] _, _, completion in
+                guard let self else {
+                    completion(false)
+                    return
+                }
+                Task { @MainActor in
+                    await self.environment.queueStore.remove(entryID: entryID)
+                    self.applyEntries(self.environment.queueStore.entries)
+                    completion(true)
+                }
+            }
+            removeAction.backgroundColor = .systemRed
+            return UISwipeActionsConfiguration(actions: [removeAction])
+        }
+
+        let layout = UICollectionViewCompositionalLayout.list(using: listConfig)
+        collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        collectionView.backgroundColor = .clear
+        collectionView.delegate = self
+        collectionView.dragInteractionEnabled = true
+        collectionView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(collectionView)
+
+        NSLayoutConstraint.activate([
+            collectionView.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 8),
+            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+    }
+
+    private func setupEmptyState() {
+        emptyLabel.text = "Nothing queued up next."
+        emptyLabel.font = UIFontMetrics(forTextStyle: .body).scaledFont(
+            for: .systemFont(ofSize: 16, weight: .regular)
+        )
+        emptyLabel.adjustsFontForContentSizeCategory = true
+        emptyLabel.textColor = ThemeColors.secondaryInk
+        emptyLabel.textAlignment = .center
+        emptyLabel.isHidden = true
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(emptyLabel)
+
+        NSLayoutConstraint.activate([
+            emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        ])
+    }
+
+    private func configureDataSource() {
+        let cellRegistration = UICollectionView.CellRegistration<UpNextCell, UUID> { [weak self] cell, _, entryID in
+            guard let self,
+                  let entry = self.environment.queueStore.entries.first(where: { $0.entryID == entryID }) else {
+                return
+            }
+            cell.configure(with: entry.item, loader: self.environment.artworkLoader)
+            cell.accessories = [.reorder(displayed: .always)]
+        }
+
+        dataSource = UICollectionViewDiffableDataSource<Section, UUID>(
+            collectionView: collectionView
+        ) { collectionView, indexPath, entryID in
+            collectionView.dequeueConfiguredReusableCell(using: cellRegistration, for: indexPath, item: entryID)
+        }
+
+        dataSource.reorderingHandlers.canReorderItem = { _ in true }
+        dataSource.reorderingHandlers.didReorder = { [weak self] transaction in
+            guard let self else { return }
+            let finalIDs = transaction.finalSnapshot.itemIdentifiers
+            Task { @MainActor in
+                await self.environment.queueStore.reorder(entryIDs: finalIDs)
+            }
+        }
+    }
+
+    private func applyEntries(_ entries: [QueueItemRecord]) {
+        clearButton.isHidden = entries.isEmpty
+        emptyLabel.isHidden = !entries.isEmpty
+
+        let ids = entries.map(\.entryID)
+        let currentIDs = dataSource.snapshot().itemIdentifiers
+        var changedIDs: [UUID] = []
+        var newMap: [UUID: QueueItemRecord] = [:]
+
+        for entry in entries {
+            newMap[entry.entryID] = entry
+            if let prev = lastRenderedEntries[entry.entryID], prev.item != entry.item {
+                changedIDs.append(entry.entryID)
+            }
+        }
+
+        if ids != currentIDs || !changedIDs.isEmpty {
+            var snapshot = NSDiffableDataSourceSnapshot<Section, UUID>()
+            snapshot.appendSections([.queue])
+            snapshot.appendItems(ids, toSection: .queue)
+            let validChanged = changedIDs.filter { snapshot.indexOfItem($0) != nil }
+            if !validChanged.isEmpty {
+                snapshot.reconfigureItems(validChanged)
+            }
+            dataSource.apply(snapshot, animatingDifferences: view.window != nil && ids != currentIDs)
+        }
+
+        lastRenderedEntries = newMap
+    }
+}
+
+extension UpNextViewController: UICollectionViewDelegate {
+    func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        collectionView.deselectItem(at: indexPath, animated: true)
+        guard let entryID = dataSource.itemIdentifier(for: indexPath),
+              let entry = environment.queueStore.entries.first(where: { $0.entryID == entryID }) else {
+            return
+        }
+        onSelectEntry?(entry)
+    }
+}
+
+private final class UpNextCell: UICollectionViewListCell {
+    private let artworkView = ArtworkTileView(cornerRadius: 10)
+    private let titleLabel = UILabel()
+    private let subtitleLabel = UILabel()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setupViews()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        artworkView.resetForReuse()
+        titleLabel.text = nil
+        subtitleLabel.text = nil
+    }
+
+    override func updateConfiguration(using state: UICellConfigurationState) {
+        super.updateConfiguration(using: state)
+        var config = UIBackgroundConfiguration.listCell()
+        config.backgroundColor = state.isHighlighted ? ThemeColors.highlightRowBackground : .clear
+        backgroundConfiguration = config
+    }
+
+    private func setupViews() {
+        artworkView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(artworkView)
+
+        titleLabel.font = UIFontMetrics(forTextStyle: .body).scaledFont(
+            for: .systemFont(ofSize: 16, weight: .semibold)
+        )
+        titleLabel.adjustsFontForContentSizeCategory = true
+        titleLabel.textColor = ThemeColors.primaryInk
+        titleLabel.numberOfLines = 1
+
+        subtitleLabel.font = UIFontMetrics(forTextStyle: .caption1).scaledFont(
+            for: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        )
+        subtitleLabel.adjustsFontForContentSizeCategory = true
+        subtitleLabel.textColor = ThemeColors.secondaryInk
+        subtitleLabel.numberOfLines = 1
+
+        let stack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+        stack.axis = .vertical
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            artworkView.widthAnchor.constraint(equalToConstant: 48),
+            artworkView.heightAnchor.constraint(equalToConstant: 48),
+            artworkView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+            artworkView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            artworkView.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 10),
+            artworkView.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -10),
+
+            stack.leadingAnchor.constraint(equalTo: artworkView.trailingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+            stack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            stack.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -10)
+        ])
+    }
+
+    func configure(with item: MediaItemRecord, loader: ArtworkLoader) {
+        artworkView.configure(
+            artworkFile: item.artworkFile,
+            isVideo: item.isVideo,
+            showsVideoBadge: false,
+            loader: loader
+        )
+        titleLabel.text = item.title
+        subtitleLabel.text = "\(item.format) · \(DurationFormatter.formatLength(item.duration))"
+    }
+}

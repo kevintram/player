@@ -5,6 +5,9 @@ final class RootTabBarController: UITabBarController {
     let libraryViewController: LibraryViewController
     let searchViewController: SearchViewController
     private var libraryTab: UITab!
+    private let miniPlayerView = MiniPlayerAccessoryView()
+    private var miniPlayerAccessory: UITabAccessory?
+    private weak var presentedPlayer: PlayerViewController?
 
     init(environment: AppEnvironment) {
         self.environment = environment
@@ -23,6 +26,8 @@ final class RootTabBarController: UITabBarController {
         view.backgroundColor = ThemeColors.background
         view.tintColor = ThemeColors.primaryInk
 
+        wireCallbacks()
+
         let libraryNav = UINavigationController(rootViewController: libraryViewController)
         let searchNav = UINavigationController(rootViewController: searchViewController)
 
@@ -36,6 +41,88 @@ final class RootTabBarController: UITabBarController {
         let searchTab = UISearchTab { _ in searchNav }
         tabs = [libTab, searchTab]
         selectedTab = libTab
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.environment.libraryStore.reload()
+            await self.environment.queueStore.reload()
+            self.environment.playbackController.restoreLastPlayedItem(from: self.environment.libraryStore.items)
+        }
+    }
+
+    override func updateProperties() {
+        super.updateProperties()
+        let playback = environment.playbackController
+        let item = playback.currentItem
+        let isPlaying = playback.isPlaying
+
+        if let item {
+            miniPlayerView.configure(item: item, isPlaying: isPlaying, loader: environment.artworkLoader)
+            if bottomAccessory == nil {
+                let accessory = miniPlayerAccessory ?? UITabAccessory(contentView: miniPlayerView)
+                miniPlayerAccessory = accessory
+                setBottomAccessory(accessory, animated: view.window != nil)
+            }
+        } else if bottomAccessory != nil {
+            setBottomAccessory(nil, animated: view.window != nil)
+        }
+    }
+
+    private func wireCallbacks() {
+        let openAndPlay: (MediaItemRecord) -> Void = { [weak self] item in
+            guard let self else { return }
+            if self.environment.playbackController.currentItem?.id != item.id {
+                self.environment.playbackController.loadAndPlay(item)
+            } else if !self.environment.playbackController.isPlaying {
+                self.environment.playbackController.play()
+            }
+            self.presentPlayer()
+        }
+
+        let playNext: (MediaItemRecord) -> Void = { [weak self] item in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.environment.queueStore.playNext(itemID: item.id)
+                self.showToast("Playing Next")
+            }
+        }
+
+        let playLast: (MediaItemRecord) -> Void = { [weak self] item in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.environment.queueStore.playLast(itemID: item.id)
+                self.showToast("Added to Up Next")
+            }
+        }
+
+        libraryViewController.onSelectItem = openAndPlay
+        libraryViewController.onPlayNext = playNext
+        libraryViewController.onPlayLast = playLast
+
+        searchViewController.onSelectItem = openAndPlay
+        searchViewController.onPlayNext = playNext
+        searchViewController.onPlayLast = playLast
+
+        miniPlayerView.onTapOpenPlayer = { [weak self] in
+            self?.presentPlayer()
+        }
+        miniPlayerView.onTogglePlayPause = { [weak self] in
+            self?.environment.playbackController.togglePlayPause()
+        }
+    }
+
+    func presentPlayer() {
+        guard environment.playbackController.currentItem != nil else { return }
+        if presentedPlayer != nil { return }
+
+        let playerVC = PlayerViewController(environment: environment)
+        playerVC.modalPresentationStyle = .pageSheet
+        if let sheet = playerVC.sheetPresentationController {
+            sheet.detents = [.large()]
+            sheet.prefersGrabberVisible = false
+        }
+        presentedPlayer = playerVC
+        present(playerVC, animated: true)
     }
 
     func importExternalURLs(_ urls: [URL]) {
@@ -73,7 +160,6 @@ final class RootTabBarController: UITabBarController {
                 addedIDs.append(contentsOf: result.importedIDs)
                 failures.append(contentsOf: result.failures)
 
-                // Clean up Documents/Inbox copies created by iOS when openInPlace == false.
                 for inboxURL in inboxURLsToClean {
                     try? FileManager.default.removeItem(at: inboxURL)
                 }
@@ -89,7 +175,7 @@ final class RootTabBarController: UITabBarController {
 
             if !addedIDs.isEmpty {
                 self.environment.libraryStore.highlightBriefly(addedIDs)
-                self.showAddedToLibraryToast()
+                self.showToast("Added to Library")
             }
             if !failures.isEmpty {
                 ImportErrorAlert.present(for: failures, from: self)
@@ -98,20 +184,25 @@ final class RootTabBarController: UITabBarController {
     }
 
     func handleSyncResult(_ result: LibrarySyncResult) {
+        if !result.removedIDs.isEmpty {
+            for removedID in result.removedIDs {
+                environment.playbackController.handleItemDeleted(id: removedID)
+            }
+        }
         if !result.incomingAddedIDs.isEmpty {
             selectedTab = libraryTab
             environment.libraryStore.highlightBriefly(result.incomingAddedIDs)
-            showAddedToLibraryToast()
+            showToast("Added to Library")
         }
         if !result.failures.isEmpty {
             ImportErrorAlert.present(for: result.failures, from: self)
         }
     }
 
-    func showAddedToLibraryToast() {
+    func showToast(_ message: String) {
         let extraOffset: CGFloat = bottomAccessory != nil ? 76 : 14
         ToastView.show(
-            message: "Added to Library",
+            message: message,
             in: view,
             above: tabBar.topAnchor,
             bottomOffset: extraOffset
