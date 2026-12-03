@@ -72,10 +72,16 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         var results: [String] = []
 
         for case let fileURL as URL in enumerator {
+            let resolvedPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            // Skip iOS's Documents/Inbox directory used for Open-In handoffs so LibrarySync never races or resurrects deleted items.
+            if resolvedPath == prefix + "Inbox" || resolvedPath.hasPrefix(prefix + "Inbox/") {
+                enumerator.skipDescendants()
+                continue
+            }
+
             let values = try? fileURL.resourceValues(forKeys: Set(keys))
             guard values?.isRegularFile == true, values?.isHidden != true else { continue }
 
-            let resolvedPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
             if resolvedPath.hasPrefix(prefix) {
                 let relative = String(resolvedPath.dropFirst(prefix.count))
                 results.append(relative)

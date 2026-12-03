@@ -34,6 +34,27 @@ enum ImportFailureReason: Equatable, Sendable {
                 return .unreadableFile
             }
         }
+
+        var current: NSError? = error as NSError
+        while let nsError = current {
+            if nsError.domain == NSCocoaErrorDomain {
+                switch nsError.code {
+                case NSFileWriteOutOfSpaceError:
+                    return .notEnoughStorage
+                case NSUbiquitousFileUnavailableError,
+                     NSUbiquitousFileNotUploadedDueToQuotaError,
+                     NSUbiquitousFileUbiquityServerNotAvailable:
+                    return .iCloudDownloadFailed
+                default:
+                    break
+                }
+            } else if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOSPC) {
+                return .notEnoughStorage
+            } else if nsError.domain == NSURLErrorDomain || nsError.domain == "PHPhotosErrorDomain" {
+                return .iCloudDownloadFailed
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
         return .unreadableFile
     }
 }
