@@ -184,6 +184,7 @@ final class LibraryStore {
     func setPlayed(_ isPlayed: Bool, for id: UUID) async {
         try? await dataActor.updatePlaybackProgress(id: id, position: 0, isPlayed: isPlayed)
         await reload()
+        NotificationCenter.default.post(name: .libraryDidChange, object: nil)
     }
 
     private static func normalizeForSearch(_ text: String) -> String {

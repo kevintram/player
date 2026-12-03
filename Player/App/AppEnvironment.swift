@@ -15,6 +15,8 @@ final class AppEnvironment {
     let settings: SettingsStore
     let artworkLoader: ArtworkLoader
     let libraryStore: LibraryStore
+    let queueStore: QueueStore
+    let playbackController: PlaybackController
     let importService: ImportService
     let librarySync: LibrarySync
 
@@ -36,11 +38,32 @@ final class AppEnvironment {
 
         let artworkLoader = ArtworkLoader(fileStore: fileStore)
         self.artworkLoader = artworkLoader
-        self.libraryStore = LibraryStore(
+
+        let libraryStore = LibraryStore(
             dataActor: sharedDataActor,
             fileStore: fileStore,
             artworkLoader: artworkLoader
         )
+        self.libraryStore = libraryStore
+
+        let queueStore = QueueStore(dataActor: sharedDataActor)
+        self.queueStore = queueStore
+
+        let playbackController = PlaybackController(
+            dataActor: sharedDataActor,
+            fileStore: fileStore,
+            settings: settings,
+            clock: clock,
+            queueStore: queueStore
+        )
+        self.playbackController = playbackController
+
+        libraryStore.onItemDeleted = { [weak playbackController, weak queueStore] id in
+            playbackController?.handleItemDeleted(id: id)
+            Task { @MainActor in
+                await queueStore?.reload()
+            }
+        }
 
         let notifyChange: @Sendable () -> Void = {
             Task { @MainActor in

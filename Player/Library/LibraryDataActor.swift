@@ -80,6 +80,161 @@ actor LibraryDataActor {
         try context.save()
     }
 
+    // MARK: - Queue Operations
+
+    func fetchQueueRecords() throws -> [QueueItemRecord] {
+        let context = makeContext()
+        let descriptor = FetchDescriptor<QueueEntry>(
+            sortBy: [SortDescriptor(\QueueEntry.sortIndex, order: .forward)]
+        )
+        let entries = try context.fetch(descriptor)
+        return entries.compactMap { entry in
+            guard let item = entry.item, item.importState == .ready else { return nil }
+            return QueueItemRecord(
+                entryID: entry.id,
+                sortIndex: entry.sortIndex,
+                item: Self.record(from: item)
+            )
+        }
+    }
+
+    func playNext(itemID: UUID) throws {
+        let context = makeContext()
+        guard let target = try fetchItem(id: itemID, in: context), target.importState == .ready else { return }
+
+        var entries = try fetchSortedQueueEntries(in: context)
+        for existing in entries where existing.item?.id == itemID {
+            context.delete(existing)
+        }
+        entries.removeAll { $0.item?.id == itemID }
+
+        let newEntry = QueueEntry(item: target, sortIndex: 0)
+        context.insert(newEntry)
+        entries.insert(newEntry, at: 0)
+        reindex(entries)
+        try context.save()
+    }
+
+    func playLast(itemID: UUID) throws {
+        let context = makeContext()
+        guard let target = try fetchItem(id: itemID, in: context), target.importState == .ready else { return }
+
+        var entries = try fetchSortedQueueEntries(in: context)
+        for existing in entries where existing.item?.id == itemID {
+            context.delete(existing)
+        }
+        entries.removeAll { $0.item?.id == itemID }
+
+        let newEntry = QueueEntry(item: target, sortIndex: entries.count)
+        context.insert(newEntry)
+        entries.append(newEntry)
+        reindex(entries)
+        try context.save()
+    }
+
+    func removeQueueEntry(entryID: UUID) throws {
+        let context = makeContext()
+        var entries = try fetchSortedQueueEntries(in: context)
+        guard let index = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        let removed = entries.remove(at: index)
+        context.delete(removed)
+        reindex(entries)
+        try context.save()
+    }
+
+    func reorderQueue(entryIDs: [UUID]) throws {
+        let context = makeContext()
+        let entries = try fetchSortedQueueEntries(in: context)
+        let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
+        var ordered: [QueueEntry] = []
+        var seen = Set<UUID>()
+        for id in entryIDs {
+            if let entry = byID[id] {
+                ordered.append(entry)
+                seen.insert(id)
+            }
+        }
+        // Preserve any entries not present in the client list at the tail.
+        for entry in entries where !seen.contains(entry.id) {
+            ordered.append(entry)
+        }
+        reindex(ordered)
+        try context.save()
+    }
+
+    func moveQueueEntry(from sourceIndex: Int, to destinationIndex: Int) throws {
+        let context = makeContext()
+        var entries = try fetchSortedQueueEntries(in: context)
+            .filter { $0.item?.importState == .ready }
+        guard entries.indices.contains(sourceIndex),
+              destinationIndex >= 0,
+              destinationIndex < entries.count,
+              sourceIndex != destinationIndex else {
+            return
+        }
+        let moved = entries.remove(at: sourceIndex)
+        entries.insert(moved, at: destinationIndex)
+        reindex(entries)
+        try context.save()
+    }
+
+    func clearQueue() throws {
+        let context = makeContext()
+        let entries = try fetchSortedQueueEntries(in: context)
+        for entry in entries {
+            context.delete(entry)
+        }
+        try context.save()
+    }
+
+    func popNextQueueItem() throws -> MediaItemRecord? {
+        let context = makeContext()
+        var entries = try fetchSortedQueueEntries(in: context)
+        while !entries.isEmpty {
+            let first = entries.removeFirst()
+            let item = first.item
+            context.delete(first)
+            if let item, item.importState == .ready {
+                let record = Self.record(from: item)
+                reindex(entries)
+                try context.save()
+                return record
+            }
+        }
+        try context.save()
+        return nil
+    }
+
+    private func fetchSortedQueueEntries(in context: ModelContext) throws -> [QueueEntry] {
+        let descriptor = FetchDescriptor<QueueEntry>(
+            sortBy: [SortDescriptor(\QueueEntry.sortIndex, order: .forward)]
+        )
+        return try context.fetch(descriptor)
+    }
+
+    private func reindex(_ entries: [QueueEntry]) {
+        for (index, entry) in entries.enumerated() {
+            entry.sortIndex = index
+        }
+    }
+
+    private static func record(from item: MediaItem) -> MediaItemRecord {
+        MediaItemRecord(
+            id: item.id,
+            relativePath: item.relativePath,
+            fingerprint: item.fingerprint,
+            title: item.title,
+            format: item.format,
+            isVideo: item.isVideo,
+            duration: item.duration,
+            position: item.position,
+            isPlayed: item.isPlayed,
+            artworkFile: item.artworkFile,
+            dateAdded: item.dateAdded,
+            importState: item.importState
+        )
+    }
+
     func insertPlaceholder(
         id: UUID,
         relativePath: String,

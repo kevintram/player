@@ -1,0 +1,514 @@
+import AVFoundation
+import Foundation
+import Observation
+import UIKit
+
+@MainActor
+@Observable
+final class PlaybackController {
+    let player: AVPlayer
+
+    private(set) var currentItem: MediaItemRecord?
+    private(set) var isPlaying: Bool = false
+    private(set) var position: Double = 0
+    private(set) var duration: Double = 0
+    private(set) var rate: Double
+
+    var onBeforePlay: (@MainActor () -> Void)?
+    var onPlaybackStateChanged: (@MainActor () -> Void)?
+
+    private let dataActor: LibraryDataActor
+    private let fileStore: any FileStoreProtocol
+    private let settings: SettingsStore
+    private let clock: any ClockProtocol
+    private let queueStore: QueueStore
+
+    private var timeObserverToken: Any?
+    private var endObserverToken: (any NSObjectProtocol)?
+    private var timeControlObservation: NSKeyValueObservation?
+    private var isScrubbing: Bool = false
+    private var isSeeking: Bool = false
+    private var wantsAutoplay: Bool = false
+    private var lastSavedAt: Date?
+    private var activeLoadToken: UInt64 = 0
+    private var activeSeekToken: UInt64 = 0
+    private var pendingPersistTask: Task<Void, Never>?
+
+    init(
+        dataActor: LibraryDataActor,
+        fileStore: any FileStoreProtocol,
+        settings: SettingsStore,
+        clock: any ClockProtocol,
+        queueStore: QueueStore,
+        player: AVPlayer = AVPlayer()
+    ) {
+        self.dataActor = dataActor
+        self.fileStore = fileStore
+        self.settings = settings
+        self.clock = clock
+        self.queueStore = queueStore
+        self.player = player
+        self.rate = settings.playbackSpeed
+
+        self.player.defaultRate = Float(self.rate)
+        self.player.actionAtItemEnd = .pause
+        setupObservers()
+    }
+
+    isolated deinit {
+        if let timeObserverToken {
+            player.removeTimeObserver(timeObserverToken)
+        }
+        if let endObserverToken {
+            NotificationCenter.default.removeObserver(endObserverToken)
+        }
+        timeControlObservation?.invalidate()
+    }
+
+    var remainingDuration: Double {
+        max(0, duration - position)
+    }
+
+    // MARK: - Loading & Transport
+
+    func loadAndPlay(_ item: MediaItemRecord) {
+        load(item, autoplay: true)
+    }
+
+    func load(_ item: MediaItemRecord, autoplay: Bool, savePrevious: Bool = true) {
+        if savePrevious, let previous = currentItem, previous.id != item.id {
+            persistCurrentPosition(force: true)
+        }
+
+        activeLoadToken &+= 1
+        activeSeekToken &+= 1
+        let loadToken = activeLoadToken
+        let seekToken = activeSeekToken
+
+        // Always pause before replacing so audio from the previous rate doesn't bleed or play when autoplay == false.
+        player.pause()
+        isPlaying = false
+        isScrubbing = false
+        wantsAutoplay = autoplay
+
+        let mediaURL = fileStore.mediaURL(forRelativePath: item.relativePath)
+        let playerItem = AVPlayerItem(url: mediaURL)
+        playerItem.audioTimePitchAlgorithm = .timeDomain
+
+        currentItem = item
+        duration = item.duration
+        let startPosition = (item.isPlayed || item.position <= 0) ? 0 : min(item.position, max(item.duration, 0))
+        position = startPosition
+        lastSavedAt = clock.now()
+        settings.nowPlayingItemID = item.id
+
+        player.defaultRate = Float(rate)
+        player.replaceCurrentItem(with: playerItem)
+
+        if startPosition > 0 {
+            isSeeking = true
+            let target = CMTime(seconds: startPosition, preferredTimescale: 600)
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.activeLoadToken == loadToken,
+                          self.activeSeekToken == seekToken else {
+                        return
+                    }
+                    self.isSeeking = false
+                    if self.wantsAutoplay {
+                        self.play()
+                    } else {
+                        self.onPlaybackStateChanged?()
+                    }
+                }
+            }
+        } else {
+            isSeeking = false
+            if autoplay {
+                play()
+            } else {
+                onPlaybackStateChanged?()
+            }
+        }
+    }
+
+    func restoreLastPlayedItem(from libraryItems: [MediaItemRecord]) {
+        guard currentItem == nil,
+              let savedID = settings.nowPlayingItemID,
+              let item = libraryItems.first(where: { $0.id == savedID && $0.importState == .ready }) else {
+            return
+        }
+        load(item, autoplay: false, savePrevious: false)
+    }
+
+    func play() {
+        guard let item = currentItem else { return }
+        wantsAutoplay = true
+        onBeforePlay?()
+        // If current item was marked played / parked at EOF, seek to zero before starting.
+        if item.isPlayed && position <= 0 {
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        player.defaultRate = Float(rate)
+        player.playImmediately(atRate: Float(rate))
+        isPlaying = true
+        onPlaybackStateChanged?()
+    }
+
+    func pause() {
+        wantsAutoplay = false
+        player.pause()
+        isPlaying = false
+        persistCurrentPosition(force: true)
+        onPlaybackStateChanged?()
+    }
+
+    func togglePlayPause() {
+        if isPlaying {
+            pause()
+        } else {
+            play()
+        }
+    }
+
+    func stopAndClear() {
+        activeLoadToken &+= 1
+        activeSeekToken &+= 1
+        wantsAutoplay = false
+        isScrubbing = false
+        isSeeking = false
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        currentItem = nil
+        isPlaying = false
+        position = 0
+        duration = 0
+        lastSavedAt = nil
+        settings.nowPlayingItemID = nil
+        onPlaybackStateChanged?()
+    }
+
+    /// Marks the currently loaded item played or unplayed atomically without racing `pause()` persistence.
+    func setCurrentItemPlayed(_ isPlayed: Bool) async {
+        guard let item = currentItem else { return }
+        let loadToken = activeLoadToken
+
+        if isPlayed {
+            wantsAutoplay = false
+            player.pause()
+            isPlaying = false
+        }
+
+        // Wait for any earlier background persist to finish so it cannot clobber our explicit played state.
+        if let pending = pendingPersistTask {
+            await pending.value
+        }
+        guard activeLoadToken == loadToken else { return }
+
+        if isPlayed {
+            position = 0
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        }
+
+        let persistedPosition = isPlayed ? 0 : position
+        let updatedItem = MediaItemRecord(
+            id: item.id,
+            relativePath: item.relativePath,
+            fingerprint: item.fingerprint,
+            title: item.title,
+            format: item.format,
+            isVideo: item.isVideo,
+            duration: duration > 0 ? duration : item.duration,
+            position: persistedPosition,
+            isPlayed: isPlayed,
+            artworkFile: item.artworkFile,
+            dateAdded: item.dateAdded,
+            importState: item.importState
+        )
+        currentItem = updatedItem
+        lastSavedAt = clock.now()
+
+        try? await dataActor.updatePlaybackProgress(id: item.id, position: persistedPosition, isPlayed: isPlayed)
+        NotificationCenter.default.post(name: .libraryDidChange, object: nil)
+        onPlaybackStateChanged?()
+    }
+
+    // MARK: - Skip & Scrubbing
+
+    func skipBackward(seconds: Double = 15) {
+        seek(to: position - seconds)
+    }
+
+    func skipForward(seconds: Double = 30) {
+        seek(to: position + seconds)
+    }
+
+    func seek(to targetSeconds: Double) {
+        guard currentItem != nil else { return }
+        let clamped = clampPosition(targetSeconds)
+        position = clamped
+
+        activeSeekToken &+= 1
+        let seekToken = activeSeekToken
+        let loadToken = activeLoadToken
+        isSeeking = true
+
+        let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      finished,
+                      self.activeLoadToken == loadToken,
+                      self.activeSeekToken == seekToken else {
+                    return
+                }
+                self.isSeeking = false
+                self.persistCurrentPosition(force: true)
+                self.onPlaybackStateChanged?()
+            }
+        }
+    }
+
+    func beginScrubbing() {
+        isScrubbing = true
+        activeSeekToken &+= 1
+        isSeeking = false
+    }
+
+    func previewScrub(to seconds: Double) {
+        position = clampPosition(seconds)
+    }
+
+    func endScrubbing(at seconds: Double) {
+        guard currentItem != nil else {
+            isScrubbing = false
+            return
+        }
+        let clamped = clampPosition(seconds)
+        position = clamped
+
+        activeSeekToken &+= 1
+        let seekToken = activeSeekToken
+        let loadToken = activeLoadToken
+        isSeeking = true
+
+        let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      finished,
+                      self.activeLoadToken == loadToken,
+                      self.activeSeekToken == seekToken else {
+                    return
+                }
+                self.isScrubbing = false
+                self.isSeeking = false
+                self.persistCurrentPosition(force: true)
+                self.onPlaybackStateChanged?()
+            }
+        }
+    }
+
+    // MARK: - Speed
+
+    func setSpeed(_ newSpeed: Double) {
+        let clamped = SettingsStore.clampSpeed(newSpeed)
+        rate = clamped
+        settings.playbackSpeed = clamped
+        player.defaultRate = Float(clamped)
+        if isPlaying {
+            player.rate = Float(clamped)
+        }
+        onPlaybackStateChanged?()
+    }
+
+    // MARK: - Lifecycle & Persistence
+
+    func handleItemDeleted(id: UUID) {
+        if currentItem?.id == id {
+            stopAndClear()
+        }
+    }
+
+    func handleBackgroundTransition() {
+        persistCurrentPosition(force: true, useBackgroundTask: true)
+    }
+
+    func persistCurrentPosition(force: Bool, useBackgroundTask: Bool = false) {
+        guard let item = currentItem else { return }
+        let now = clock.now()
+        if !force && !ResumePolicy.shouldSavePeriodically(lastSavedAt: lastSavedAt, now: now) {
+            return
+        }
+        lastSavedAt = now
+
+        let state = ResumePolicy.persistedState(position: position, duration: duration)
+        let updatedItem = MediaItemRecord(
+            id: item.id,
+            relativePath: item.relativePath,
+            fingerprint: item.fingerprint,
+            title: item.title,
+            format: item.format,
+            isVideo: item.isVideo,
+            duration: duration > 0 ? duration : item.duration,
+            position: state.position,
+            isPlayed: state.isPlayed,
+            artworkFile: item.artworkFile,
+            dateAdded: item.dateAdded,
+            importState: item.importState
+        )
+        currentItem = updatedItem
+
+        let dataActor = self.dataActor
+        let itemID = item.id
+        let bgToken = useBackgroundTask ? BackgroundTaskToken(name: "SaveResumePosition") : nil
+
+        let previousTask = pendingPersistTask
+        pendingPersistTask = Task {
+            if let previousTask {
+                await previousTask.value
+            }
+            try? await dataActor.updatePlaybackProgress(id: itemID, position: state.position, isPlayed: state.isPlayed)
+            await MainActor.run {
+                NotificationCenter.default.post(name: .libraryDidChange, object: nil)
+                bgToken?.end()
+            }
+        }
+    }
+
+    /// Exposed internally for deterministic autoplay/end-of-item unit testing.
+    func handleItemDidPlayToEnd() async {
+        guard let finished = currentItem else { return }
+        let loadToken = activeLoadToken
+
+        wantsAutoplay = false
+        isPlaying = false
+        position = 0
+        lastSavedAt = clock.now()
+
+        if let pending = pendingPersistTask {
+            await pending.value
+        }
+        guard activeLoadToken == loadToken else { return }
+
+        try? await dataActor.updatePlaybackProgress(id: finished.id, position: 0, isPlayed: true)
+        guard activeLoadToken == loadToken else { return }
+        NotificationCenter.default.post(name: .libraryDidChange, object: nil)
+
+        let nextItem = await queueStore.popNext()
+        guard activeLoadToken == loadToken else { return }
+
+        if let nextItem {
+            // Do not call persistCurrentPosition on `finished`, which is already saved as played.
+            load(nextItem, autoplay: true, savePrevious: false)
+        } else {
+            // Rewind AVPlayer away from EOF so tapping Play immediately replays from 0:00.
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+            currentItem = MediaItemRecord(
+                id: finished.id,
+                relativePath: finished.relativePath,
+                fingerprint: finished.fingerprint,
+                title: finished.title,
+                format: finished.format,
+                isVideo: finished.isVideo,
+                duration: duration > 0 ? duration : finished.duration,
+                position: 0,
+                isPlayed: true,
+                artworkFile: finished.artworkFile,
+                dateAdded: finished.dateAdded,
+                importState: finished.importState
+            )
+            onPlaybackStateChanged?()
+        }
+    }
+
+    // MARK: - Private Observers
+
+    private func setupObservers() {
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            MainActor.assumeIsolated {
+                self?.handlePeriodicTime(time)
+            }
+        }
+
+        endObserverToken = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let finishedID = (notification.object as? AVPlayerItem).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated {
+                guard let self,
+                      let finishedID,
+                      let activeItem = self.player.currentItem,
+                      ObjectIdentifier(activeItem) == finishedID else {
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    await self?.handleItemDidPlayToEnd()
+                }
+            }
+        }
+
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let nowPlaying = (player.timeControlStatus == .playing)
+                if self.isPlaying != nowPlaying && player.timeControlStatus != .waitingToPlayAtSpecifiedRate {
+                    self.isPlaying = nowPlaying
+                    self.onPlaybackStateChanged?()
+                }
+            }
+        }
+    }
+
+    private func handlePeriodicTime(_ time: CMTime) {
+        guard currentItem != nil else { return }
+
+        if let playerItem = player.currentItem {
+            let itemDuration = CMTimeGetSeconds(playerItem.duration)
+            if itemDuration.isFinite && itemDuration > 0 && abs(itemDuration - duration) > 0.25 {
+                duration = itemDuration
+            }
+        }
+
+        guard !isScrubbing && !isSeeking else { return }
+        let seconds = CMTimeGetSeconds(time)
+        if seconds.isFinite && seconds >= 0 {
+            position = clampPosition(seconds)
+            if isPlaying {
+                persistCurrentPosition(force: false)
+            }
+        }
+    }
+
+    private func clampPosition(_ seconds: Double) -> Double {
+        guard seconds.isFinite else { return 0 }
+        if duration > 0 {
+            return min(max(seconds, 0), duration)
+        }
+        return max(seconds, 0)
+    }
+}
+
+@MainActor
+private final class BackgroundTaskToken {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+    init(name: String) {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        let id = identifier
+        identifier = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+}

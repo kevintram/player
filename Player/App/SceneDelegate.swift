@@ -47,7 +47,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         Task { @MainActor [weak self] in
             let result = await env.librarySync.sync()
             await env.libraryStore.reload()
+            await env.queueStore.reload()
             self?.rootTabBarController?.handleSyncResult(result)
         }
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        environment?.playbackController.handleBackgroundTransition()
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        environment?.playbackController.handleBackgroundTransition()
     }
 }

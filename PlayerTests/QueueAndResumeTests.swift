@@ -1,0 +1,172 @@
+import Foundation
+import Testing
+@testable import Player
+
+@MainActor
+struct QueueAndResumeTests {
+    @Test
+    func resumePolicyMarksPlayedWithinLast30SecondsOr98Percent() {
+        // 10-minute file (600s): 31s left (94.8%) is not played; 30s left IS played.
+        #expect(!ResumePolicy.isNearEnd(position: 569, duration: 600))
+        #expect(ResumePolicy.isNearEnd(position: 570, duration: 600))
+
+        // 1-hour file (3600s): 97.8% (3520s) is not played; >= 98% (3528s) IS played.
+        #expect(!ResumePolicy.isNearEnd(position: 3520, duration: 3600))
+        #expect(ResumePolicy.isNearEnd(position: 3528, duration: 3600))
+
+        let nearEnd = ResumePolicy.persistedState(position: 3575, duration: 3600)
+        #expect(nearEnd.position == 0)
+        #expect(nearEnd.isPlayed == true)
+
+        let mid = ResumePolicy.persistedState(position: 1200, duration: 3600)
+        #expect(mid.position == 1200)
+        #expect(mid.isPlayed == false)
+
+        // Short 20s clip: 10s (50%) must NOT be marked played, 19.7s (98.5%) IS marked played.
+        #expect(!ResumePolicy.isNearEnd(position: 10, duration: 20))
+        #expect(ResumePolicy.isNearEnd(position: 19.7, duration: 20))
+    }
+
+    @Test
+    func savesPeriodicallyWithFakeClockAndRestoresPosition() async throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let dataActor = LibraryDataActor(modelContainer: container)
+        let fileStore = FakeFileStore()
+        let clock = FakeClock(now: Date(timeIntervalSince1970: 1_000))
+        let suiteName = "com.kevintram.player.resume.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = SettingsStore(userDefaults: defaults)
+        let queueStore = QueueStore(dataActor: dataActor)
+
+        let itemID = UUID()
+        try await dataActor.insertReadyItem(
+            id: itemID,
+            relativePath: "book.m4b",
+            fingerprint: "fp-book",
+            title: "Part 2 — Trunk",
+            format: "M4B",
+            isVideo: false,
+            duration: 3600,
+            artworkFile: nil,
+            dateAdded: clock.now()
+        )
+        let records = try await dataActor.fetchAllLibraryRecords()
+        let record = try #require(records.first)
+
+        let playback = PlaybackController(
+            dataActor: dataActor,
+            fileStore: fileStore,
+            settings: settings,
+            clock: clock,
+            queueStore: queueStore
+        )
+        playback.load(record, autoplay: false)
+        playback.previewScrub(to: 420)
+
+        // Within 5 seconds, non-forced save should be throttled.
+        clock.advance(by: 3)
+        playback.persistCurrentPosition(force: false)
+        var fetched = try #require(try await dataActor.fetchAllLibraryRecords().first)
+        #expect(fetched.position == 0)
+
+        // After >= 5 seconds, periodic save persists position.
+        clock.advance(by: 2)
+        playback.persistCurrentPosition(force: false)
+        try await Task.sleep(for: .milliseconds(50))
+        fetched = try #require(try await dataActor.fetchAllLibraryRecords().first)
+        #expect(fetched.position == 420)
+        #expect(fetched.isPlayed == false)
+
+        // Restoring into a fresh PlaybackController picks up saved position.
+        let restored = PlaybackController(
+            dataActor: dataActor,
+            fileStore: fileStore,
+            settings: settings,
+            clock: clock,
+            queueStore: queueStore
+        )
+        restored.restoreLastPlayedItem(from: [fetched])
+        #expect(restored.currentItem?.id == itemID)
+        #expect(restored.position == 420)
+    }
+
+    @Test
+    func queueSupportsPlayNextPlayLastReorderRemoveClearAndAutoplay() async throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let dataActor = LibraryDataActor(modelContainer: container)
+        let fileStore = FakeFileStore()
+        let clock = FakeClock()
+        let suiteName = "com.kevintram.player.queue.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = SettingsStore(userDefaults: defaults)
+        let queueStore = QueueStore(dataActor: dataActor)
+
+        let id1 = UUID()
+        let id2 = UUID()
+        let id3 = UUID()
+        for (idx, id) in [id1, id2, id3].enumerated() {
+            try await dataActor.insertReadyItem(
+                id: id,
+                relativePath: "track-\(idx + 1).mp3",
+                fingerprint: "fp-\(idx + 1)",
+                title: "Track \(idx + 1)",
+                format: "MP3",
+                isVideo: false,
+                duration: 300,
+                artworkFile: nil,
+                dateAdded: clock.now()
+            )
+        }
+
+        // Play Last / Play Next ordering.
+        await queueStore.playLast(itemID: id2)
+        await queueStore.playLast(itemID: id3)
+        await queueStore.playNext(itemID: id1)
+        #expect(queueStore.entries.map(\.item.id) == [id1, id2, id3])
+
+        // Reorder: move index 2 (id3) to index 0.
+        await queueStore.move(from: 2, to: 0)
+        #expect(queueStore.entries.map(\.item.id) == [id3, id1, id2])
+
+        // Remove middle item (id1).
+        let middleEntryID = queueStore.entries[1].entryID
+        await queueStore.remove(entryID: middleEntryID)
+        #expect(queueStore.entries.map(\.item.id) == [id3, id2])
+
+        // Autoplay next when current item ends.
+        let playback = PlaybackController(
+            dataActor: dataActor,
+            fileStore: fileStore,
+            settings: settings,
+            clock: clock,
+            queueStore: queueStore
+        )
+        let items = try await dataActor.fetchAllLibraryRecords()
+        let current = try #require(items.first { $0.id == id1 })
+        playback.load(current, autoplay: false)
+
+        await playback.handleItemDidPlayToEnd()
+        // Allow any async background persist tasks to settle to ensure finished track stays marked played.
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(playback.currentItem?.id == id3)
+        #expect(queueStore.entries.map(\.item.id) == [id2])
+
+        // Finished item must stay marked played with position 0 even after loading next track.
+        let updatedFinished = try #require(try await dataActor.fetchAllLibraryRecords().first { $0.id == id1 })
+        #expect(updatedFinished.isPlayed == true)
+        #expect(updatedFinished.position == 0)
+
+        // Marking current item played updates both PlaybackController and SwiftData.
+        await playback.setCurrentItemPlayed(true)
+        #expect(playback.currentItem?.isPlayed == true)
+        #expect(playback.position == 0)
+        let persistedCurrent = try #require(try await dataActor.fetchAllLibraryRecords().first { $0.id == id3 })
+        #expect(persistedCurrent.isPlayed == true)
+
+        // Clear queue.
+        await queueStore.clear()
+        #expect(queueStore.entries.isEmpty)
+    }
+}
