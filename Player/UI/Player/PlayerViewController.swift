@@ -785,7 +785,7 @@ final class PlayerViewController: UIViewController {
             let mediumDetent = UISheetPresentationController.Detent.medium()
             let largeDetent = UISheetPresentationController.Detent.large()
             if #available(iOS 26.1, *) {
-                largeDetent.backgroundEffect = UIBlurEffect(style: .dark)
+                largeDetent.backgroundEffect = UIBlurEffect(style: .systemUltraThinMaterialDark)
             }
             sheet.detents = [mediumDetent, largeDetent]
             sheet.prefersGrabberVisible = true
