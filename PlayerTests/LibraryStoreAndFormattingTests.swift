@@ -108,4 +108,71 @@ struct LibraryStoreAndFormattingTests {
         #expect(multiple?.title == "Couldn’t Import 2 Files")
         #expect(multiple?.message == "a.mkv\nb.mp4")
     }
+
+    @Test
+    func tracksRecentlyPlayedOrderAndCapsAtThree() async throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let fileStore = FakeFileStore()
+        let dataActor = LibraryDataActor(modelContainer: container)
+        let loader = ArtworkLoader(fileStore: fileStore)
+        let store = LibraryStore(dataActor: dataActor, fileStore: fileStore, artworkLoader: loader)
+        let clock = FakeClock(now: Date(timeIntervalSince1970: 5_000))
+        let suiteName = "com.kevintram.player.recent.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = SettingsStore(userDefaults: defaults)
+        let queueStore = QueueStore(dataActor: dataActor)
+
+        var ids: [UUID] = []
+        for idx in 1...4 {
+            let id = UUID()
+            ids.append(id)
+            try await dataActor.insertReadyItem(
+                id: id,
+                relativePath: "track-\(idx).mp3",
+                fingerprint: "fp-recent-\(idx)",
+                title: "Track \(idx)",
+                format: "MP3",
+                isVideo: false,
+                duration: 180,
+                artworkFile: nil,
+                dateAdded: Date(timeIntervalSince1970: Double(idx * 100))
+            )
+        }
+
+        await store.reload()
+        #expect(store.recentlyPlayed().isEmpty)
+
+        // Restoring an item without starting playback must not stamp lastPlayedAt.
+        let playback = PlaybackController(
+            dataActor: dataActor,
+            fileStore: fileStore,
+            settings: settings,
+            clock: clock,
+            queueStore: queueStore
+        )
+        settings.nowPlayingItemID = ids[0]
+        playback.restoreLastPlayedItem(from: store.items)
+        await playback.flushPendingPersistence()
+        await store.reload()
+        #expect(store.recentlyPlayed().isEmpty)
+
+        // Playing 4 items in sequence records lastPlayedAt and caps Recently Played at 3 newest.
+        for id in ids {
+            let item = try #require(store.item(withID: id))
+            clock.advance(by: 10)
+            playback.loadAndPlay(item)
+            await playback.flushPendingPersistence()
+        }
+        await store.reload()
+        #expect(store.recentlyPlayed(limit: 3).map(\.title) == ["Track 4", "Track 3", "Track 2"])
+
+        // Replaying Track 1 promotes it to the front.
+        let first = try #require(store.item(withID: ids[0]))
+        clock.advance(by: 10)
+        playback.loadAndPlay(first)
+        await playback.flushPendingPersistence()
+        await store.reload()
+        #expect(store.recentlyPlayed(limit: 3).map(\.title) == ["Track 1", "Track 4", "Track 3"])
+    }
 }

@@ -159,10 +159,49 @@ final class PlaybackController {
         if item.isPlayed && position <= 0 {
             player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
         }
+        let playedAt = clock.now()
+        currentItem = item.with(lastPlayedAt: playedAt)
+        recordLastPlayed(id: item.id, playedAt: playedAt)
         player.defaultRate = Float(rate)
         player.playImmediately(atRate: Float(rate))
         isPlaying = true
         onPlaybackStateChanged?()
+    }
+
+    func flushPendingPersistence() async {
+        while let pending = pendingPersistTask {
+            await pending.value
+            if pendingPersistTask == pending {
+                pendingPersistTask = nil
+                break
+            }
+        }
+    }
+
+    @discardableResult
+    private func enqueuePersistence(
+        useBackgroundTask: Bool = false,
+        operation: @Sendable @escaping (LibraryDataActor) async -> Void
+    ) -> Task<Void, Never> {
+        let dataActor = self.dataActor
+        let bgToken = useBackgroundTask ? BackgroundTaskToken(name: "SaveResumePosition") : nil
+        let previousTask = pendingPersistTask
+        let task = Task {
+            if let previousTask {
+                await previousTask.value
+            }
+            await operation(dataActor)
+            NotificationCenter.default.post(name: .libraryDidChange, object: nil)
+            bgToken?.end()
+        }
+        pendingPersistTask = task
+        return task
+    }
+
+    private func recordLastPlayed(id: UUID, playedAt: Date) {
+        enqueuePersistence { dataActor in
+            try? await dataActor.recordLastPlayed(id: id, playedAt: playedAt)
+        }
     }
 
     func pause() {
@@ -211,10 +250,10 @@ final class PlaybackController {
         }
 
         // Wait for any earlier background persist to finish so it cannot clobber our explicit played state.
-        if let pending = pendingPersistTask {
-            await pending.value
-        }
-        guard activeLoadToken == loadToken else { return }
+        await flushPendingPersistence()
+        guard activeLoadToken == loadToken,
+              let latestItem = currentItem,
+              latestItem.id == item.id else { return }
 
         if isPlayed {
             position = 0
@@ -222,25 +261,19 @@ final class PlaybackController {
         }
 
         let persistedPosition = isPlayed ? 0 : position
-        let updatedItem = MediaItemRecord(
-            id: item.id,
-            relativePath: item.relativePath,
-            fingerprint: item.fingerprint,
-            title: item.title,
-            format: item.format,
-            isVideo: item.isVideo,
-            duration: duration > 0 ? duration : item.duration,
+        let updatedItem = latestItem.with(
+            duration: duration > 0 ? duration : latestItem.duration,
             position: persistedPosition,
-            isPlayed: isPlayed,
-            artworkFile: item.artworkFile,
-            dateAdded: item.dateAdded,
-            importState: item.importState
+            isPlayed: isPlayed
         )
         currentItem = updatedItem
         lastSavedAt = clock.now()
 
-        try? await dataActor.updatePlaybackProgress(id: item.id, position: persistedPosition, isPlayed: isPlayed)
-        NotificationCenter.default.post(name: .libraryDidChange, object: nil)
+        let itemID = latestItem.id
+        let persistTask = enqueuePersistence { dataActor in
+            try? await dataActor.updatePlaybackProgress(id: itemID, position: persistedPosition, isPlayed: isPlayed)
+        }
+        await persistTask.value
         onPlaybackStateChanged?()
     }
 
@@ -363,36 +396,16 @@ final class PlaybackController {
         lastSavedAt = now
 
         let state = ResumePolicy.persistedState(position: position, duration: duration)
-        let updatedItem = MediaItemRecord(
-            id: item.id,
-            relativePath: item.relativePath,
-            fingerprint: item.fingerprint,
-            title: item.title,
-            format: item.format,
-            isVideo: item.isVideo,
+        let updatedItem = item.with(
             duration: duration > 0 ? duration : item.duration,
             position: state.position,
-            isPlayed: state.isPlayed,
-            artworkFile: item.artworkFile,
-            dateAdded: item.dateAdded,
-            importState: item.importState
+            isPlayed: state.isPlayed
         )
         currentItem = updatedItem
 
-        let dataActor = self.dataActor
         let itemID = item.id
-        let bgToken = useBackgroundTask ? BackgroundTaskToken(name: "SaveResumePosition") : nil
-
-        let previousTask = pendingPersistTask
-        pendingPersistTask = Task {
-            if let previousTask {
-                await previousTask.value
-            }
+        enqueuePersistence(useBackgroundTask: useBackgroundTask) { dataActor in
             try? await dataActor.updatePlaybackProgress(id: itemID, position: state.position, isPlayed: state.isPlayed)
-            await MainActor.run {
-                NotificationCenter.default.post(name: .libraryDidChange, object: nil)
-                bgToken?.end()
-            }
         }
     }
 
@@ -406,17 +419,18 @@ final class PlaybackController {
         position = 0
         lastSavedAt = clock.now()
 
-        if let pending = pendingPersistTask {
-            await pending.value
-        }
-        guard activeLoadToken == loadToken else { return }
+        await flushPendingPersistence()
+        guard activeLoadToken == loadToken, !wantsAutoplay else { return }
 
-        try? await dataActor.updatePlaybackProgress(id: finished.id, position: 0, isPlayed: true)
-        guard activeLoadToken == loadToken else { return }
-        NotificationCenter.default.post(name: .libraryDidChange, object: nil)
+        let finishedID = finished.id
+        let persistTask = enqueuePersistence { dataActor in
+            try? await dataActor.updatePlaybackProgress(id: finishedID, position: 0, isPlayed: true)
+        }
+        await persistTask.value
+        guard activeLoadToken == loadToken, !wantsAutoplay else { return }
 
         let nextItem = await queueStore.popNext()
-        guard activeLoadToken == loadToken else { return }
+        guard activeLoadToken == loadToken, !wantsAutoplay else { return }
 
         if let nextItem {
             // Do not call persistCurrentPosition on `finished`, which is already saved as played.
@@ -424,19 +438,11 @@ final class PlaybackController {
         } else {
             // Rewind AVPlayer away from EOF so tapping Play immediately replays from 0:00.
             player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
-            currentItem = MediaItemRecord(
-                id: finished.id,
-                relativePath: finished.relativePath,
-                fingerprint: finished.fingerprint,
-                title: finished.title,
-                format: finished.format,
-                isVideo: finished.isVideo,
-                duration: duration > 0 ? duration : finished.duration,
+            let latest = (currentItem?.id == finishedID ? currentItem : nil) ?? finished
+            currentItem = latest.with(
+                duration: duration > 0 ? duration : latest.duration,
                 position: 0,
-                isPlayed: true,
-                artworkFile: finished.artworkFile,
-                dateAdded: finished.dateAdded,
-                importState: finished.importState
+                isPlayed: true
             )
             onPlaybackStateChanged?()
         }

@@ -26,6 +26,7 @@ final class MediaItem {
     var isPlayed: Bool
     var artworkFile: String?
     var dateAdded: Date
+    var lastPlayedAt: Date?
 
     // Persisted primitives backing `importState` so SwiftData predicates and migrations remain simple.
     var importStatusRaw: String
@@ -93,6 +94,7 @@ final class MediaItem {
         isPlayed: Bool = false,
         artworkFile: String? = nil,
         dateAdded: Date = Date(),
+        lastPlayedAt: Date? = nil,
         importState: ImportState = .ready
     ) {
         self.id = id
@@ -106,6 +108,7 @@ final class MediaItem {
         self.isPlayed = isPlayed
         self.artworkFile = artworkFile
         self.dateAdded = dateAdded
+        self.lastPlayedAt = lastPlayedAt
         self.importStatusRaw = "ready"
         self.importProgress = 1
         self.importErrorMessage = nil

@@ -54,22 +54,7 @@ actor LibraryDataActor {
             sortBy: [SortDescriptor(\MediaItem.dateAdded, order: .reverse)]
         )
         let items = try context.fetch(descriptor)
-        return items.map { item in
-            MediaItemRecord(
-                id: item.id,
-                relativePath: item.relativePath,
-                fingerprint: item.fingerprint,
-                title: item.title,
-                format: item.format,
-                isVideo: item.isVideo,
-                duration: item.duration,
-                position: item.position,
-                isPlayed: item.isPlayed,
-                artworkFile: item.artworkFile,
-                dateAdded: item.dateAdded,
-                importState: item.importState
-            )
-        }
+        return items.map(Self.record(from:))
     }
 
     func updatePlaybackProgress(id: UUID, position: Double, isPlayed: Bool) throws {
@@ -77,6 +62,13 @@ actor LibraryDataActor {
         guard let item = try fetchItem(id: id, in: context) else { return }
         item.position = position.isFinite ? max(0, position) : 0
         item.isPlayed = isPlayed
+        try context.save()
+    }
+
+    func recordLastPlayed(id: UUID, playedAt: Date) throws {
+        let context = makeContext()
+        guard let item = try fetchItem(id: id, in: context) else { return }
+        item.lastPlayedAt = playedAt
         try context.save()
     }
 
@@ -231,6 +223,7 @@ actor LibraryDataActor {
             isPlayed: item.isPlayed,
             artworkFile: item.artworkFile,
             dateAdded: item.dateAdded,
+            lastPlayedAt: item.lastPlayedAt,
             importState: item.importState
         )
     }

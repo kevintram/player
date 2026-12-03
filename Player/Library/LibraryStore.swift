@@ -14,7 +14,61 @@ struct MediaItemRecord: Identifiable, Hashable, Sendable {
     let isPlayed: Bool
     let artworkFile: String?
     let dateAdded: Date
+    let lastPlayedAt: Date?
     let importState: ImportState
+
+    init(
+        id: UUID,
+        relativePath: String,
+        fingerprint: String,
+        title: String,
+        format: String,
+        isVideo: Bool,
+        duration: Double,
+        position: Double,
+        isPlayed: Bool,
+        artworkFile: String?,
+        dateAdded: Date,
+        lastPlayedAt: Date? = nil,
+        importState: ImportState
+    ) {
+        self.id = id
+        self.relativePath = relativePath
+        self.fingerprint = fingerprint
+        self.title = title
+        self.format = format
+        self.isVideo = isVideo
+        self.duration = duration
+        self.position = position
+        self.isPlayed = isPlayed
+        self.artworkFile = artworkFile
+        self.dateAdded = dateAdded
+        self.lastPlayedAt = lastPlayedAt
+        self.importState = importState
+    }
+
+    func with(
+        duration: Double? = nil,
+        position: Double? = nil,
+        isPlayed: Bool? = nil,
+        lastPlayedAt: Date? = nil
+    ) -> MediaItemRecord {
+        MediaItemRecord(
+            id: id,
+            relativePath: relativePath,
+            fingerprint: fingerprint,
+            title: title,
+            format: format,
+            isVideo: isVideo,
+            duration: duration ?? self.duration,
+            position: position ?? self.position,
+            isPlayed: isPlayed ?? self.isPlayed,
+            artworkFile: artworkFile,
+            dateAdded: dateAdded,
+            lastPlayedAt: lastPlayedAt ?? self.lastPlayedAt,
+            importState: importState
+        )
+    }
 
     var remainingDuration: Double {
         guard duration.isFinite, position.isFinite else { return 0 }
@@ -118,6 +172,20 @@ final class LibraryStore {
 
     func item(withID id: UUID) -> MediaItemRecord? {
         items.first { $0.id == id }
+    }
+
+    func recentlyPlayed(limit: Int = 3) -> [MediaItemRecord] {
+        guard limit > 0 else { return [] }
+        return items
+            .filter { $0.importState == .ready && $0.lastPlayedAt != nil }
+            .sorted { lhs, rhs in
+                let lhsDate = lhs.lastPlayedAt ?? .distantPast
+                let rhsDate = rhs.lastPlayedAt ?? .distantPast
+                if lhsDate != rhsDate { return lhsDate > rhsDate }
+                return lhs.dateAdded > rhs.dateAdded
+            }
+            .prefix(limit)
+            .map { $0 }
     }
 
     func items(matching query: String) -> [MediaItemRecord] {
