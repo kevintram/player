@@ -51,7 +51,8 @@ struct MediaItemRecord: Identifiable, Hashable, Sendable {
         duration: Double? = nil,
         position: Double? = nil,
         isPlayed: Bool? = nil,
-        lastPlayedAt: Date? = nil
+        lastPlayedAt: Date? = nil,
+        importState: ImportState? = nil
     ) -> MediaItemRecord {
         MediaItemRecord(
             id: id,
@@ -66,7 +67,7 @@ struct MediaItemRecord: Identifiable, Hashable, Sendable {
             artworkFile: artworkFile,
             dateAdded: dateAdded,
             lastPlayedAt: lastPlayedAt ?? self.lastPlayedAt,
-            importState: importState
+            importState: importState ?? self.importState
         )
     }
 
@@ -132,6 +133,8 @@ final class LibraryStore {
     @ObservationIgnored private var cachedRecentlyPlayed: [MediaItemRecord]?
     @ObservationIgnored private var cachedSearchEntries: [(item: MediaItemRecord, normalizedTitle: String)]?
     @ObservationIgnored private var cachedSearchLocaleID: String?
+    @ObservationIgnored private var transientImportProgress: [UUID: (progress: Double, generation: UInt64)] = [:]
+    @ObservationIgnored private var terminatedImportIDs: [UUID: UInt64] = [:]
 
     private struct PlaybackPatch {
         var position: Double?
@@ -321,6 +324,7 @@ final class LibraryStore {
                 }
             }
 
+            let previousIDs = Set(indexByID.keys)
             await beforeReload?()
             guard generation == reloadGeneration else { return }
             guard var records = try? await dataActor.fetchAllLibraryRecords() else { return }
@@ -335,6 +339,32 @@ final class LibraryStore {
                             lastPlayedAt: patch.lastPlayedAt
                         )
                     }
+                }
+            }
+
+            if !transientImportProgress.isEmpty {
+                var seenIDs = Set<UUID>()
+                for index in records.indices {
+                    let record = records[index]
+                    guard let entry = transientImportProgress[record.id] else { continue }
+                    seenIDs.insert(record.id)
+                    switch record.importState {
+                    case .waiting, .importing:
+                        records[index] = record.with(importState: .importing(entry.progress))
+                    case .ready, .failed:
+                        transientImportProgress.removeValue(forKey: record.id)
+                    }
+                }
+                // Prune progress entries absent from this snapshot unless the ID was not yet in `items`
+                // and its progress arrived during this pass (a newly queued placeholder awaiting reload).
+                transientImportProgress = transientImportProgress.filter { id, entry in
+                    seenIDs.contains(id) || (!previousIDs.contains(id) && entry.generation >= generation)
+                }
+            }
+
+            if !terminatedImportIDs.isEmpty {
+                terminatedImportIDs = terminatedImportIDs.filter { _, termGeneration in
+                    termGeneration >= generation
                 }
             }
 
@@ -401,6 +431,53 @@ final class LibraryStore {
         remaining.removeAll { $0.id == id }
         replaceItems(remaining)
     }
+
+    func applyTransientImportProgress(id: UUID, progress: Double) {
+        guard terminatedImportIDs[id] == nil else { return }
+        let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
+        if let existingEntry = transientImportProgress[id], clamped <= existingEntry.progress {
+            return
+        }
+        guard let index = indexByID[id], items.indices.contains(index), items[index].id == id else {
+            transientImportProgress[id] = (progress: clamped, generation: reloadGeneration)
+            return
+        }
+        let existing = items[index]
+        switch existing.importState {
+        case .waiting:
+            break
+        case .importing(let currentProgress):
+            guard clamped > currentProgress else { return }
+        case .ready, .failed:
+            transientImportProgress.removeValue(forKey: id)
+            return
+        }
+        transientImportProgress[id] = (progress: clamped, generation: reloadGeneration)
+        let updated = existing.with(importState: .importing(clamped))
+        // Transient progress only mutates non-ready rows, so ready-only caches
+        // (cachedReadyItems, cachedRecentlyPlayed, cachedSearchEntries) remain valid.
+        if existing.isVideo {
+            cachedVideoItems = nil
+        } else {
+            cachedAudioItems = nil
+        }
+        items[index] = updated
+    }
+
+    func clearTransientImportProgress(id: UUID) {
+        transientImportProgress.removeValue(forKey: id)
+        terminatedImportIDs[id] = reloadGeneration
+    }
+
+    #if DEBUG
+    var transientImportProgressCountForTesting: Int {
+        transientImportProgress.count
+    }
+
+    var hasCachedSearchEntriesForTesting: Bool {
+        cachedSearchEntries != nil
+    }
+    #endif
 
     func applyPlaybackPatch(
         id: UUID,

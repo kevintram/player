@@ -1,5 +1,6 @@
 import Foundation
 import SwiftData
+import Synchronization
 import Testing
 @testable import Player
 
@@ -308,5 +309,45 @@ struct LibrarySyncTests {
         #expect(LibrarySyncResult(addedIDs: [], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], purgedOrphans: true, failures: []).hasChanges == true)
         #expect(LibrarySyncResult(addedIDs: [UUID()], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], failures: []).hasChanges == true)
         #expect(LibrarySyncResult(addedIDs: [], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], failures: [ImportFailure(filename: "x.mkv", reason: .unsupportedFormat("MKV"))]).hasChanges == false)
+    }
+
+    @Test
+    func syncCoalescesLibraryChangedNotificationsWhenDiscoveringManyFiles() async throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let fileStore = FakeFileStore()
+        let inspector = FakeMediaInspector()
+        let clock = FakeClock()
+
+        for idx in 1...15 {
+            fileStore.seedDocumentFile(relativePath: "doc-\(idx).mp3", fingerprint: "fp-doc-\(idx)")
+        }
+        for idx in 1...5 {
+            let incoming = URL(fileURLWithPath: "/fake/AppGroup/Incoming/inc-\(idx).m4a")
+            fileStore.seedIncomingFile(url: incoming, fingerprint: "fp-inc-\(idx)")
+        }
+
+        let notifyCount = Mutex(0)
+        let dataActor = LibraryDataActor(modelContainer: container)
+        let importService = ImportService(
+            dataActor: dataActor,
+            fileStore: fileStore,
+            mediaInspector: inspector,
+            clock: clock,
+            onLibraryChanged: { notifyCount.withLock { $0 += 1 } }
+        )
+        let sync = LibrarySync(
+            dataActor: dataActor,
+            fileStore: fileStore,
+            importService: importService,
+            clock: clock,
+            onLibraryChanged: { notifyCount.withLock { $0 += 1 } },
+            notifyInterval: .seconds(10)
+        )
+
+        let result = await sync.sync()
+        #expect(result.addedIDs.count == 20)
+        #expect(result.incomingAddedIDs.count == 5)
+        // With notifyInterval > pass duration, all 20 discovered files coalesce into 1 reload notification.
+        #expect(notifyCount.withLock { $0 } == 1)
     }
 }

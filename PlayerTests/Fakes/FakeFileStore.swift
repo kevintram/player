@@ -13,6 +13,9 @@ final class FakeFileStore: FileStoreProtocol, Sendable {
         var incomingFiles: [URL: String] = [:] // incomingURL -> fingerprint
         var artworkFiles: [String: Data] = [:]
         var copyFailuresByFilename: [String: Error] = [:]
+        var copyProgressStepsByFilename: [String: [Double]] = [:]
+        var copyStepDelayByFilename: [String: Duration] = [:]
+        var copyStartHookByFilename: [String: @Sendable () async throws -> Void] = [:]
         var listDocumentsError: Error?
     }
 
@@ -55,6 +58,17 @@ final class FakeFileStore: FileStoreProtocol, Sendable {
         state.withLock { $0.copyFailuresByFilename[filename] = error }
     }
 
+    func setCopyProgressSteps(_ steps: [Double], stepDelay: Duration? = nil, forFilename filename: String) {
+        state.withLock {
+            $0.copyProgressStepsByFilename[filename] = steps
+            $0.copyStepDelayByFilename[filename] = stepDelay
+        }
+    }
+
+    func setCopyStartHook(_ hook: @escaping @Sendable () async throws -> Void, forFilename filename: String) {
+        state.withLock { $0.copyStartHookByFilename[filename] = hook }
+    }
+
     func savedArtworkData(for filename: String) -> Data? {
         state.withLock { $0.artworkFiles[filename] }
     }
@@ -93,7 +107,11 @@ final class FakeFileStore: FileStoreProtocol, Sendable {
         preferredFilename: String,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> String {
-        let relativePath: String = try state.withLock { s in
+        let hook = state.withLock { $0.copyStartHookByFilename[preferredFilename] }
+        if let hook {
+            try await hook()
+        }
+        let (relativePath, steps, delay): (String, [Double], Duration?) = try state.withLock { s in
             if let errorToThrow = s.copyFailuresByFilename[preferredFilename] {
                 throw errorToThrow
             }
@@ -102,10 +120,17 @@ final class FakeFileStore: FileStoreProtocol, Sendable {
             }
             let dest = Self.uniqueName(preferredFilename, existing: s.documentFiles)
             s.documentFiles[dest] = fp
-            return dest
+            let steps = s.copyProgressStepsByFilename[preferredFilename] ?? [0.5, 1.0]
+            let delay = s.copyStepDelayByFilename[preferredFilename]
+            return (dest, steps, delay)
         }
-        onProgress(0.5)
-        onProgress(1.0)
+        for step in steps {
+            try Task.checkCancellation()
+            onProgress(step)
+            if let delay {
+                try await Task.sleep(for: delay)
+            }
+        }
         return relativePath
     }
 

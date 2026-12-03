@@ -1,5 +1,6 @@
 import Foundation
 import SwiftData
+import Synchronization
 
 enum ImportFailureReason: Equatable, Sendable {
     case unsupportedFormat(String)
@@ -82,23 +83,36 @@ actor ImportService {
     private let clock: any ClockProtocol
     private let dataActor: LibraryDataActor
     private let onLibraryChanged: @Sendable () -> Void
+    private let onImportProgress: @Sendable (UUID, Double?) -> Void
+    private let structuralNotifyInterval: Duration
+    private let progressMinInterval: Duration
 
     private var activeItemIDs = Set<UUID>()
     private var inFlightRelativePaths = Set<String>()
     private var inFlightFingerprints = Set<String>()
+
+    private var lastStructuralNotify: ContinuousClock.Instant?
+    private var hasUnnotifiedStructuralChanges = false
+    private var trailingNotifyTask: Task<Void, Never>?
 
     init(
         dataActor: LibraryDataActor,
         fileStore: any FileStoreProtocol,
         mediaInspector: any MediaInspectorProtocol,
         clock: any ClockProtocol,
-        onLibraryChanged: @escaping @Sendable () -> Void = {}
+        onLibraryChanged: @escaping @Sendable () -> Void = {},
+        onImportProgress: @escaping @Sendable (UUID, Double?) -> Void = { _, _ in },
+        structuralNotifyInterval: Duration = .milliseconds(150),
+        progressMinInterval: Duration = .milliseconds(66)
     ) {
         self.dataActor = dataActor
         self.fileStore = fileStore
         self.mediaInspector = mediaInspector
         self.clock = clock
         self.onLibraryChanged = onLibraryChanged
+        self.onImportProgress = onImportProgress
+        self.structuralNotifyInterval = structuralNotifyInterval
+        self.progressMinInterval = progressMinInterval
     }
 
     init(
@@ -106,15 +120,60 @@ actor ImportService {
         fileStore: any FileStoreProtocol,
         mediaInspector: any MediaInspectorProtocol,
         clock: any ClockProtocol,
-        onLibraryChanged: @escaping @Sendable () -> Void = {}
+        onLibraryChanged: @escaping @Sendable () -> Void = {},
+        onImportProgress: @escaping @Sendable (UUID, Double?) -> Void = { _, _ in },
+        structuralNotifyInterval: Duration = .milliseconds(150),
+        progressMinInterval: Duration = .milliseconds(66)
     ) {
         self.init(
             dataActor: LibraryDataActor(modelContainer: modelContainer),
             fileStore: fileStore,
             mediaInspector: mediaInspector,
             clock: clock,
-            onLibraryChanged: onLibraryChanged
+            onLibraryChanged: onLibraryChanged,
+            onImportProgress: onImportProgress,
+            structuralNotifyInterval: structuralNotifyInterval,
+            progressMinInterval: progressMinInterval
         )
+    }
+
+    private func notifyStructureImmediately() {
+        trailingNotifyTask?.cancel()
+        trailingNotifyTask = nil
+        hasUnnotifiedStructuralChanges = false
+        lastStructuralNotify = ContinuousClock.now
+        onLibraryChanged()
+    }
+
+    private func notifyStructureThrottled() {
+        let now = ContinuousClock.now
+        if let last = lastStructuralNotify {
+            let elapsed = last.duration(to: now)
+            if elapsed >= structuralNotifyInterval {
+                notifyStructureImmediately()
+            } else {
+                hasUnnotifiedStructuralChanges = true
+                if trailingNotifyTask == nil {
+                    let remaining = structuralNotifyInterval - elapsed
+                    trailingNotifyTask = Task { [weak self] in
+                        try? await Task.sleep(for: remaining)
+                        guard !Task.isCancelled else { return }
+                        await self?.flushStructuralNotification()
+                    }
+                }
+            }
+        } else {
+            notifyStructureImmediately()
+        }
+    }
+
+    private func flushStructuralNotification() {
+        trailingNotifyTask?.cancel()
+        trailingNotifyTask = nil
+        guard hasUnnotifiedStructuralChanges else { return }
+        hasUnnotifiedStructuralChanges = false
+        lastStructuralNotify = ContinuousClock.now
+        onLibraryChanged()
     }
 
     func activeSnapshot() -> ActiveImportSnapshot {
@@ -190,7 +249,7 @@ actor ImportService {
             }
             do {
                 try await dataActor.insertPlaceholders(seeds)
-                onLibraryChanged()
+                notifyStructureImmediately()
             } catch {
                 for entry in queued {
                     activeItemIDs.remove(entry.id)
@@ -202,36 +261,36 @@ actor ImportService {
 
         var knownFingerprints = Set<String>()
 
+        func cancelRemaining(from startIndex: Int) async {
+            let remainingIDs = queued[startIndex...].map(\.id)
+            for id in remainingIDs {
+                activeItemIDs.remove(id)
+                onImportProgress(id, nil)
+            }
+            try? await dataActor.deleteItems(ids: remainingIDs)
+            hasUnnotifiedStructuralChanges = true
+        }
+
         for (index, entry) in queued.enumerated() {
             if Task.isCancelled {
-                let remainingIDs = queued[index...].map(\.id)
-                for id in remainingIDs {
-                    activeItemIDs.remove(id)
-                }
-                try? await dataActor.deleteItems(ids: remainingIDs)
-                onLibraryChanged()
+                await cancelRemaining(from: index)
                 break
             }
 
             let filename = entry.url.lastPathComponent
-            try? await dataActor.updateImportState(id: entry.id, state: .importing(0))
-            onLibraryChanged()
+            onImportProgress(entry.id, 0)
 
             let fingerprint: String
             do {
                 fingerprint = try await fileStore.fingerprint(for: entry.url)
             } catch is CancellationError {
-                let remainingIDs = queued[index...].map(\.id)
-                for id in remainingIDs {
-                    activeItemIDs.remove(id)
-                }
-                try? await dataActor.deleteItems(ids: remainingIDs)
-                onLibraryChanged()
+                await cancelRemaining(from: index)
                 break
             } catch {
                 activeItemIDs.remove(entry.id)
+                onImportProgress(entry.id, nil)
                 try? await dataActor.deleteItem(id: entry.id)
-                onLibraryChanged()
+                notifyStructureThrottled()
                 failures.append(ImportFailure(filename: filename, reason: ImportFailureReason.from(error)))
                 continue
             }
@@ -245,8 +304,9 @@ actor ImportService {
 
             if isDuplicate {
                 activeItemIDs.remove(entry.id)
+                onImportProgress(entry.id, nil)
                 try? await dataActor.deleteItem(id: entry.id)
-                onLibraryChanged()
+                notifyStructureThrottled()
                 skippedDuplicates += 1
                 continue
             }
@@ -255,25 +315,21 @@ actor ImportService {
 
             let relativePath: String
             do {
-                relativePath = try await copyWithSerializedProgress(
+                relativePath = try await copyWithThrottledProgress(
                     itemID: entry.id,
                     sourceURL: entry.url,
                     preferredFilename: filename
                 )
             } catch is CancellationError {
                 inFlightFingerprints.remove(fingerprint)
-                let remainingIDs = queued[index...].map(\.id)
-                for id in remainingIDs {
-                    activeItemIDs.remove(id)
-                }
-                try? await dataActor.deleteItems(ids: remainingIDs)
-                onLibraryChanged()
+                await cancelRemaining(from: index)
                 break
             } catch {
                 inFlightFingerprints.remove(fingerprint)
                 activeItemIDs.remove(entry.id)
+                onImportProgress(entry.id, nil)
                 try? await dataActor.deleteItem(id: entry.id)
-                onLibraryChanged()
+                notifyStructureThrottled()
                 failures.append(ImportFailure(filename: filename, reason: ImportFailureReason.from(error)))
                 continue
             }
@@ -288,20 +344,16 @@ actor ImportService {
                 try? fileStore.deleteFile(atRelativePath: relativePath)
                 inFlightRelativePaths.remove(relativePath)
                 inFlightFingerprints.remove(fingerprint)
-                let remainingIDs = queued[index...].map(\.id)
-                for id in remainingIDs {
-                    activeItemIDs.remove(id)
-                }
-                try? await dataActor.deleteItems(ids: remainingIDs)
-                onLibraryChanged()
+                await cancelRemaining(from: index)
                 break
             } catch {
                 try? fileStore.deleteFile(atRelativePath: relativePath)
                 inFlightRelativePaths.remove(relativePath)
                 inFlightFingerprints.remove(fingerprint)
                 activeItemIDs.remove(entry.id)
+                onImportProgress(entry.id, nil)
                 try? await dataActor.deleteItem(id: entry.id)
-                onLibraryChanged()
+                notifyStructureThrottled()
                 failures.append(ImportFailure(filename: filename, reason: ImportFailureReason.from(error)))
                 continue
             }
@@ -322,8 +374,9 @@ actor ImportService {
                 inFlightRelativePaths.remove(relativePath)
                 inFlightFingerprints.remove(fingerprint)
                 activeItemIDs.remove(entry.id)
+                onImportProgress(entry.id, nil)
                 importedIDs.append(entry.id)
-                onLibraryChanged()
+                notifyStructureThrottled()
             } catch {
                 try? fileStore.deleteFile(atRelativePath: relativePath)
                 if let artworkFilename {
@@ -332,11 +385,14 @@ actor ImportService {
                 inFlightRelativePaths.remove(relativePath)
                 inFlightFingerprints.remove(fingerprint)
                 activeItemIDs.remove(entry.id)
+                onImportProgress(entry.id, nil)
                 try? await dataActor.deleteItem(id: entry.id)
-                onLibraryChanged()
+                notifyStructureThrottled()
                 failures.append(ImportFailure(filename: filename, reason: .unreadableFile))
             }
         }
+
+        flushStructuralNotification()
 
         return ImportBatchResult(
             importedIDs: importedIDs,
@@ -349,7 +405,8 @@ actor ImportService {
     func importExistingDocumentFile(
         relativePath: String,
         fingerprint: String,
-        dateAdded: Date? = nil
+        dateAdded: Date? = nil,
+        notify: Bool = true
     ) async -> Result<UUID, ImportFailure> {
         let url = fileStore.mediaURL(forRelativePath: relativePath)
         let filename = url.lastPathComponent
@@ -385,7 +442,9 @@ actor ImportService {
                 artworkFile: artworkFilename,
                 dateAdded: dateAdded ?? clock.now()
             )
-            onLibraryChanged()
+            if notify {
+                onLibraryChanged()
+            }
             return .success(id)
         } catch {
             if let artworkFilename {
@@ -395,41 +454,39 @@ actor ImportService {
         }
     }
 
-    private func copyWithSerializedProgress(
+    private func copyWithThrottledProgress(
         itemID: UUID,
         sourceURL: URL,
         preferredFilename: String
     ) async throws -> String {
-        let (stream, continuation) = AsyncStream<Double>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let dataActor = self.dataActor
-        let notify = self.onLibraryChanged
-
-        let consumer = Task {
-            var lastWritten: Double = 0
-            for await progress in stream {
-                if progress >= 1.0 || progress - lastWritten >= 0.05 {
-                    lastWritten = progress
-                    try? await dataActor.updateImportState(id: itemID, state: .importing(progress))
-                    notify()
-                }
-            }
+        struct ProgressThrottle {
+            // Caller already emitted initial 0.0 progress before starting the copy.
+            var lastProgress: Double = 0
+            var lastEmitted: ContinuousClock.Instant?
         }
+        let throttle = Mutex(ProgressThrottle())
+        let emitProgress = self.onImportProgress
+        let minInterval = self.progressMinInterval
 
-        do {
-            let relativePath = try await fileStore.copyIntoDocuments(
-                from: sourceURL,
-                preferredFilename: preferredFilename
-            ) { progress in
-                continuation.yield(progress)
+        return try await fileStore.copyIntoDocuments(
+            from: sourceURL,
+            preferredFilename: preferredFilename
+        ) { progress in
+            let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
+            let shouldEmit = throttle.withLock { state -> Bool in
+                guard clamped > state.lastProgress else { return false }
+                let now = ContinuousClock.now
+                let isCompletion = clamped >= 1.0
+                let movedEnough = clamped - state.lastProgress >= 0.005
+                let timeElapsed = state.lastEmitted.map { $0.duration(to: now) >= minInterval } ?? true
+                guard isCompletion || (movedEnough && timeElapsed) else { return false }
+                state.lastProgress = clamped
+                state.lastEmitted = now
+                return true
             }
-            continuation.finish()
-            await consumer.value
-            return relativePath
-        } catch {
-            continuation.finish()
-            consumer.cancel()
-            await consumer.value
-            throw error
+            if shouldEmit {
+                emitProgress(itemID, clamped)
+            }
         }
     }
 

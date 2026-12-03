@@ -45,22 +45,28 @@ actor LibrarySync {
     private let clock: any ClockProtocol
     private let dataActor: LibraryDataActor
     private let onLibraryChanged: @Sendable () -> Void
+    private let notifyInterval: Duration
 
     private var inFlightTask: Task<LibrarySyncResult, Never>?
     private var hasPendingResync = false
+    private var lastNotify: ContinuousClock.Instant?
+    private var hasUnnotifiedChanges = false
+    private var trailingNotifyTask: Task<Void, Never>?
 
     init(
         dataActor: LibraryDataActor,
         fileStore: any FileStoreProtocol,
         importService: ImportService,
         clock: any ClockProtocol,
-        onLibraryChanged: @escaping @Sendable () -> Void = {}
+        onLibraryChanged: @escaping @Sendable () -> Void = {},
+        notifyInterval: Duration = .milliseconds(250)
     ) {
         self.dataActor = dataActor
         self.fileStore = fileStore
         self.importService = importService
         self.clock = clock
         self.onLibraryChanged = onLibraryChanged
+        self.notifyInterval = notifyInterval
     }
 
     init(
@@ -68,15 +74,63 @@ actor LibrarySync {
         fileStore: any FileStoreProtocol,
         importService: ImportService,
         clock: any ClockProtocol,
-        onLibraryChanged: @escaping @Sendable () -> Void = {}
+        onLibraryChanged: @escaping @Sendable () -> Void = {},
+        notifyInterval: Duration = .milliseconds(250)
     ) {
         self.init(
             dataActor: LibraryDataActor(modelContainer: modelContainer),
             fileStore: fileStore,
             importService: importService,
             clock: clock,
-            onLibraryChanged: onLibraryChanged
+            onLibraryChanged: onLibraryChanged,
+            notifyInterval: notifyInterval
         )
+    }
+
+    private func scheduleThrottledNotify() {
+        let now = ContinuousClock.now
+        if let last = lastNotify {
+            let elapsed = last.duration(to: now)
+            if elapsed >= notifyInterval {
+                trailingNotifyTask?.cancel()
+                trailingNotifyTask = nil
+                hasUnnotifiedChanges = false
+                lastNotify = now
+                onLibraryChanged()
+            } else {
+                hasUnnotifiedChanges = true
+                if trailingNotifyTask == nil {
+                    let remaining = notifyInterval - elapsed
+                    trailingNotifyTask = Task { [weak self] in
+                        try? await Task.sleep(for: remaining)
+                        guard !Task.isCancelled else { return }
+                        await self?.flushPendingNotification()
+                    }
+                }
+            }
+        } else {
+            // Defer the first notification inside a sync pass up to `notifyInterval` so fast
+            // passes emit a single coalesced reload at the end while slow passes still stream.
+            hasUnnotifiedChanges = true
+            lastNotify = now
+            if trailingNotifyTask == nil {
+                let delay = notifyInterval
+                trailingNotifyTask = Task { [weak self] in
+                    try? await Task.sleep(for: delay)
+                    guard !Task.isCancelled else { return }
+                    await self?.flushPendingNotification()
+                }
+            }
+        }
+    }
+
+    private func flushPendingNotification() {
+        trailingNotifyTask?.cancel()
+        trailingNotifyTask = nil
+        guard hasUnnotifiedChanges else { return }
+        hasUnnotifiedChanges = false
+        lastNotify = ContinuousClock.now
+        onLibraryChanged()
     }
 
     /// Runs a serialized sync. Overlapping callers coalesce cleanly onto the in-flight pass.
@@ -194,6 +248,14 @@ actor LibrarySync {
 
         let untrackedPaths = playableDiskPaths.filter { !knownRelativePaths.contains($0) }
         let baseDate = clock.now()
+        lastNotify = nil
+        hasUnnotifiedChanges = false
+        trailingNotifyTask?.cancel()
+        trailingNotifyTask = nil
+
+        if purgedOrphans {
+            scheduleThrottledNotify()
+        }
 
         for (index, relativePath) in untrackedPaths.enumerated() {
             let fileURL = fileStore.mediaURL(forRelativePath: relativePath)
@@ -218,6 +280,7 @@ actor LibrarySync {
                     matchedMissingIDs.insert(matched.id)
                     presentFingerprints.insert(fingerprint)
                     renamedIDs.append(matched.id)
+                    scheduleThrottledNotify()
                 } catch {
                     failures.append(ImportFailure(filename: fileURL.lastPathComponent, reason: .unreadableFile))
                 }
@@ -235,7 +298,8 @@ actor LibrarySync {
             let result = await importService.importExistingDocumentFile(
                 relativePath: relativePath,
                 fingerprint: fingerprint,
-                dateAdded: timestamp
+                dateAdded: timestamp,
+                notify: false
             )
             switch result {
             case .success(let newID):
@@ -244,6 +308,7 @@ actor LibrarySync {
                 if isFromIncoming {
                     incomingAddedIDs.append(newID)
                 }
+                scheduleThrottledNotify()
             case .failure(let failure):
                 if isFromIncoming {
                     try? fileStore.deleteFile(atRelativePath: relativePath)
@@ -282,9 +347,10 @@ actor LibrarySync {
             }
         }
 
-        if purgedOrphans || !addedIDs.isEmpty || !renamedIDs.isEmpty || !removedIDs.isEmpty {
-            onLibraryChanged()
+        if !removedIDs.isEmpty {
+            hasUnnotifiedChanges = true
         }
+        flushPendingNotification()
 
         return LibrarySyncResult(
             addedIDs: addedIDs,

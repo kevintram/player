@@ -364,6 +364,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
         let allRecords = try await dataActor.fetchAllLibraryRecords()
         XCTAssertEqual(allRecords.count, Self.itemCount + 50)
         let notifyCount = notificationCount.withLock { $0 }
+        XCTAssertLessThan(notifyCount, 50, "Batch import must coalesce structural notifications instead of broadcasting per progress tick")
         print(String(format: "[BENCH] BatchImport50FilesOn1000Existing: %.2f ms (libraryDidChange notifications: %d)", elapsed.milliseconds, notifyCount))
     }
 }

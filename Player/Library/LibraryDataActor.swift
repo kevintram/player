@@ -290,21 +290,6 @@ actor LibraryDataActor {
         }
     }
 
-    func updateImportState(id: UUID, state: ImportState) throws {
-        try performWrite {
-            guard let item = try fetchItem(id: id) else { return }
-            if case .importing(let nextProgress) = state {
-                if item.importState == .ready {
-                    return
-                }
-                if case .importing(let currentProgress) = item.importState, nextProgress < currentProgress {
-                    return
-                }
-            }
-            item.importState = state
-        }
-    }
-
     func finalizeImport(
         id: UUID,
         relativePath: String,

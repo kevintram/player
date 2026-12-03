@@ -140,7 +140,16 @@ final class AppEnvironment {
             fileStore: fileStore,
             mediaInspector: mediaInspector,
             clock: clock,
-            onLibraryChanged: notifyChange
+            onLibraryChanged: notifyChange,
+            onImportProgress: { [weak libraryStore] id, progress in
+                Task(priority: .userInitiated) { @MainActor [weak libraryStore] in
+                    if let progress {
+                        libraryStore?.applyTransientImportProgress(id: id, progress: progress)
+                    } else {
+                        libraryStore?.clearTransientImportProgress(id: id)
+                    }
+                }
+            }
         )
         self.importService = importService
         self.librarySync = LibrarySync(
