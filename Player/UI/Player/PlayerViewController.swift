@@ -67,6 +67,15 @@ final class PlayerViewController: UIViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        .lightContent
+    }
+
+    func allowsInteractiveDismiss(at locationInView: CGPoint) -> Bool {
+        let scrubberFrame = scrubber.convert(scrubber.bounds, to: view).insetBy(dx: -12, dy: -16)
+        return !scrubberFrame.contains(locationInView)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         // Like Apple Podcasts, the full Player always presents crisp light controls & glass

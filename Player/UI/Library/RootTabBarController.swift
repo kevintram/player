@@ -153,10 +153,16 @@ final class RootTabBarController: UITabBarController {
                 completion(true)
             }
         }
-        playerVC.modalPresentationStyle = .pageSheet
-        if let sheet = playerVC.sheetPresentationController {
-            sheet.detents = [.large()]
-            sheet.prefersGrabberVisible = false
+        playerVC.modalPresentationStyle = .fullScreen
+        playerVC.modalPresentationCapturesStatusBarAppearance = true
+        let zoomOptions = UIViewController.Transition.ZoomOptions()
+        zoomOptions.interactiveDismissShouldBegin = { [weak playerVC] context in
+            guard let playerVC else { return true }
+            return playerVC.allowsInteractiveDismiss(at: context.location)
+        }
+        playerVC.preferredTransition = .zoom(options: zoomOptions) { [weak self] _ in
+            guard let self, self.miniPlayerView.window != nil else { return nil }
+            return self.miniPlayerView
         }
         presentedPlayer = playerVC
         present(playerVC, animated: true)
