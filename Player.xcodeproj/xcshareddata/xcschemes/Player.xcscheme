@@ -51,6 +51,17 @@
                ReferencedContainer = "container:Player.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "8DA48459DF19DCAFCEDD3018"
+               BuildableName = "PlayerUITests.xctest"
+               BlueprintName = "PlayerUITests"
+               ReferencedContainer = "container:Player.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>

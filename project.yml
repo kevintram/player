@@ -41,6 +41,7 @@ targets:
     scheme:
       testTargets:
         - PlayerTests
+        - PlayerUITests
 
   PlayerShare:
     type: app-extension
@@ -73,5 +74,19 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Player.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Player"
         BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: Player
+
+  PlayerUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: PlayerUITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kevintram.player.uitests
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Player
     dependencies:
       - target: Player

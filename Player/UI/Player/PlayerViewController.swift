@@ -1,12 +1,16 @@
 import AVFoundation
 import AVKit
+import CoreImage
 import UIKit
 
 final class PlayerViewController: UIViewController {
+    // Use software rendering on a tiny downsampled image so background track auto-advance
+    // never submits a forbidden Metal GPU command while the screen is locked.
+    private nonisolated static let ambientCIContext = CIContext(options: [.useSoftwareRenderer: true])
+
     private let environment: AppEnvironment
 
     private let glowImageView = UIImageView()
-    private let glowBlurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
     private let dismissButtonGlass = GlassFactory.makeGlassView(style: .regular, cornerRadius: 20, interactive: true)
     private let dismissButton = UIButton(type: .system)
     private let moreButtonGlass = GlassFactory.makeGlassView(style: .regular, cornerRadius: 20, interactive: true)
@@ -72,6 +76,10 @@ final class PlayerViewController: UIViewController {
         setupTransport()
         setupToolbar()
         setupPictureInPicture()
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            self.updateAmbientGlowOpacity()
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -112,6 +120,8 @@ final class PlayerViewController: UIViewController {
 
     func handleDidEnterBackground() {
         isAppInBackground = true
+        glowLoadTask?.cancel()
+        glowLoadTask = nil
         // Keep video playing as audio unless the user explicitly started PiP or AirPlay video is active.
         let isExternalVideo = environment.playbackController.player.isExternalPlaybackActive
         if !isPiPStartingOrActive && !isExternalVideo {
@@ -124,6 +134,11 @@ final class PlayerViewController: UIViewController {
         if (view.window != nil || isPiPStartingOrActive),
            environment.playbackController.currentItem?.isVideo == true {
             videoView.attach(player: environment.playbackController.player)
+        }
+        if let artworkFile = environment.playbackController.currentItem?.artworkFile,
+           currentGlowArtworkFile != artworkFile || glowImageView.image == nil {
+            currentGlowArtworkFile = nil
+            updateAmbientGlow(for: artworkFile)
         }
     }
 
@@ -140,35 +155,33 @@ final class PlayerViewController: UIViewController {
 
     private func setupAmbientGlow() {
         glowImageView.contentMode = .scaleAspectFill
-        glowImageView.alpha = 0.28
         glowImageView.clipsToBounds = true
+        glowImageView.isUserInteractionEnabled = false
         glowImageView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(glowImageView)
-
-        glowBlurView.alpha = 0.85
-        glowBlurView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(glowBlurView)
+        updateAmbientGlowOpacity()
 
         let fadeMask = CAGradientLayer()
         fadeMask.colors = [
             UIColor.black.cgColor,
-            UIColor.black.withAlphaComponent(0.6).cgColor,
+            UIColor.black.withAlphaComponent(0.72).cgColor,
+            UIColor.black.withAlphaComponent(0.22).cgColor,
             UIColor.clear.cgColor
         ]
-        fadeMask.locations = [0, 0.45, 0.72]
+        fadeMask.locations = [0, 0.34, 0.66, 0.96]
         glowImageView.layer.mask = fadeMask
 
         NSLayoutConstraint.activate([
             glowImageView.topAnchor.constraint(equalTo: view.topAnchor),
             glowImageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             glowImageView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            glowImageView.heightAnchor.constraint(equalTo: view.heightAnchor, multiplier: 0.65),
-
-            glowBlurView.topAnchor.constraint(equalTo: glowImageView.topAnchor),
-            glowBlurView.leadingAnchor.constraint(equalTo: glowImageView.leadingAnchor),
-            glowBlurView.trailingAnchor.constraint(equalTo: glowImageView.trailingAnchor),
-            glowBlurView.bottomAnchor.constraint(equalTo: glowImageView.bottomAnchor)
+            glowImageView.heightAnchor.constraint(equalTo: view.heightAnchor, multiplier: 0.78)
         ])
+    }
+
+    private func updateAmbientGlowOpacity() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        glowImageView.alpha = isDark ? 0.38 : 0.28
     }
 
     override func viewDidLayoutSubviews() {
@@ -549,6 +562,7 @@ final class PlayerViewController: UIViewController {
     }
 
     private func updateAmbientGlow(for artworkFile: String?) {
+        guard !isAppInBackground else { return }
         guard currentGlowArtworkFile != artworkFile else { return }
         currentGlowArtworkFile = artworkFile
         glowLoadTask?.cancel()
@@ -556,27 +570,59 @@ final class PlayerViewController: UIViewController {
         guard let artworkFile else {
             glowImageView.image = nil
             glowImageView.isHidden = true
-            glowBlurView.isHidden = true
-            return
-        }
-
-        glowImageView.isHidden = false
-        glowBlurView.isHidden = false
-
-        if let cached = environment.artworkLoader.cachedImage(for: artworkFile) {
-            glowImageView.image = cached
             return
         }
 
         glowLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let image = await self.environment.artworkLoader.loadImage(for: artworkFile)
+            let sourceImage: UIImage?
+            if let cached = self.environment.artworkLoader.cachedImage(for: artworkFile) {
+                sourceImage = cached
+            } else {
+                sourceImage = await self.environment.artworkLoader.loadImage(for: artworkFile)
+            }
             guard !Task.isCancelled, self.currentGlowArtworkFile == artworkFile else { return }
-            self.glowImageView.image = image
-            let hasImage = (image != nil)
-            self.glowImageView.isHidden = !hasImage
-            self.glowBlurView.isHidden = !hasImage
+            guard let sourceImage else {
+                self.glowImageView.image = nil
+                self.glowImageView.isHidden = true
+                return
+            }
+
+            let blurred = await Task.detached(priority: .userInitiated) {
+                Self.makeBlurredAmbientImage(from: sourceImage)
+            }.value
+            guard !Task.isCancelled, self.currentGlowArtworkFile == artworkFile else { return }
+            self.glowImageView.image = blurred
+            self.glowImageView.isHidden = (blurred == nil)
         }
+    }
+
+    private nonisolated static func makeBlurredAmbientImage(from image: UIImage) -> UIImage? {
+        guard let ciImage = CIImage(image: image) else { return nil }
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+
+        // Downsample before Gaussian blur so ambient glow is silky smooth and near-zero cost.
+        let targetSide: CGFloat = 96
+        let scale = min(targetSide / extent.width, targetSide / extent.height, 1.0)
+        let scaled = ciImage
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .clampedToExtent()
+        let blur = CIFilter(name: "CIGaussianBlur")
+        blur?.setValue(scaled, forKey: kCIInputImageKey)
+        blur?.setValue(18.0, forKey: kCIInputRadiusKey)
+
+        let cropRect = CGRect(
+            x: 0,
+            y: 0,
+            width: max(1, floor(extent.width * scale)),
+            height: max(1, floor(extent.height * scale))
+        ).integral
+        guard let output = blur?.outputImage?.cropped(to: cropRect),
+              let rendered = ambientCIContext.createCGImage(output, from: cropRect) else {
+            return nil
+        }
+        return UIImage(cgImage: rendered, scale: 1, orientation: image.imageOrientation)
     }
 
     private func updateMoreMenu(for item: MediaItemRecord) {

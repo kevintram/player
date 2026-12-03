@@ -8,6 +8,7 @@ final class ArtworkTileView: UIView {
 
     private var currentArtworkFile: String?
     private var loadTask: Task<Void, Never>?
+    private var lastWaveformLargeState = false
 
     var cornerRadius: CGFloat {
         didSet {
@@ -78,6 +79,20 @@ final class ArtworkTileView: UIView {
             videoBadgeIcon.centerXAnchor.constraint(equalTo: videoBadgeContainer.centerXAnchor, constant: 0.5),
             videoBadgeIcon.centerYAnchor.constraint(equalTo: videoBadgeContainer.centerYAnchor)
         ])
+    }
+
+    override func layoutSubviews() {
+        if bounds.width > 0 {
+            let isLarge = bounds.width >= 140
+            if lastWaveformLargeState != isLarge {
+                lastWaveformLargeState = isLarge
+                let pointSize: CGFloat = isLarge ? 64 : 22
+                let weight: UIImage.SymbolWeight = isLarge ? .medium : .semibold
+                let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+                waveformImageView.image = UIImage(systemName: "waveform", withConfiguration: config)
+            }
+        }
+        super.layoutSubviews()
     }
 
     func configure(
