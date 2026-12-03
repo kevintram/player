@@ -12,6 +12,7 @@ final class RootTabBarController: UITabBarController {
     private var isMiniPlayerVisible = false
     private var visibilityAnimationGeneration = 0
     private weak var presentedPlayer: PlayerViewController?
+    private var reusablePlayer: PlayerViewController?
     private var activePiPPlayer: PlayerViewController?
 
     override var selectedTab: UITab? {
@@ -231,7 +232,21 @@ final class RootTabBarController: UITabBarController {
               view.window != nil else { return }
         let openState = PerformanceSignposts.begin(PerformanceSignposts.playerOpen)
 
-        let playerVC = activePiPPlayer ?? PlayerViewController(environment: environment)
+        let playerVC: PlayerViewController
+        if let existing = activePiPPlayer ?? reusablePlayer {
+            playerVC = existing
+        } else {
+            playerVC = makePlayerViewController()
+            reusablePlayer = playerVC
+        }
+        presentedPlayer = playerVC
+        present(playerVC, animated: true) {
+            PerformanceSignposts.end(PerformanceSignposts.playerOpen, openState)
+        }
+    }
+
+    private func makePlayerViewController() -> PlayerViewController {
+        let playerVC = PlayerViewController(environment: environment)
         playerVC.onPiPStateChanged = { [weak self] controller, isActive in
             self?.activePiPPlayer = isActive ? controller : nil
         }
@@ -279,18 +294,15 @@ final class RootTabBarController: UITabBarController {
             }
             return self.miniPlayerView
         }
-        presentedPlayer = playerVC
-        present(playerVC, animated: true) {
-            PerformanceSignposts.end(PerformanceSignposts.playerOpen, openState)
-        }
+        return playerVC
     }
 
     func handleDidEnterBackground() {
-        (presentedPlayer ?? activePiPPlayer)?.handleDidEnterBackground()
+        (presentedPlayer ?? activePiPPlayer ?? reusablePlayer)?.handleDidEnterBackground()
     }
 
     func handleWillEnterForeground() {
-        (presentedPlayer ?? activePiPPlayer)?.handleWillEnterForeground()
+        (presentedPlayer ?? activePiPPlayer ?? reusablePlayer)?.handleWillEnterForeground()
     }
 
     func importExternalURLs(_ urls: [URL]) {

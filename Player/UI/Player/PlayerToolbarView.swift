@@ -9,6 +9,7 @@ final class PlayerToolbarView: UIView {
 
     var onSpeedTap: (() -> Void)?
     var onUpNextTap: (() -> Void)?
+    var onAirPlayFallbackTap: (() -> Void)?
 
     var isSpeedActive: Bool = false {
         didSet { updateSpeedStyle() }
@@ -43,6 +44,9 @@ final class PlayerToolbarView: UIView {
         airPlayFallbackButton.setImage(UIImage(systemName: "airplayaudio", withConfiguration: airPlayConfig), for: .normal)
         airPlayFallbackButton.tintColor = ThemeColors.primaryInk
         airPlayFallbackButton.accessibilityLabel = "AirPlay"
+        airPlayFallbackButton.addAction(UIAction { [weak self] _ in
+            self?.onAirPlayFallbackTap?()
+        }, for: .touchUpInside)
         airPlayFallbackButton.translatesAutoresizingMaskIntoConstraints = false
         airPlayContainer.addSubview(airPlayFallbackButton)
         NSLayoutConstraint.activate([

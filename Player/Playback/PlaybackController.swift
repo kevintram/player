@@ -45,6 +45,8 @@ final class PlaybackController {
     private var activeSeekToken: UInt64 = 0
     private var activePlayToken: UInt64 = 0
     private var pendingPersistTask: Task<Void, Never>?
+    private var pendingSkipSeekTask: Task<Void, Never>?
+    private var pendingSkipTarget: Double?
     private var tapToPlaySignpost: OSSignpostIntervalState?
     private var seekSignpost: OSSignpostIntervalState?
 
@@ -71,6 +73,7 @@ final class PlaybackController {
     }
 
     isolated deinit {
+        pendingSkipSeekTask?.cancel()
         endTapToPlaySignpostIfNeeded()
         endSeekSignpostIfNeeded()
         if let timeObserverToken {
@@ -100,6 +103,7 @@ final class PlaybackController {
         activeLoadToken &+= 1
         activeSeekToken &+= 1
         activePlayToken &+= 1
+        cancelPendingSkipSeek()
         endTapToPlaySignpostIfNeeded()
         endSeekSignpostIfNeeded()
         if autoplay {
@@ -132,7 +136,9 @@ final class PlaybackController {
         if startPosition > 0 {
             isSeeking = true
             let target = CMTime(seconds: startPosition, preferredTimescale: 600)
-            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            // Allow rewind-only tolerance on video resume so playback never skips ahead past dialogue.
+            let toleranceBefore = item.isVideo ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
+            player.seek(to: target, toleranceBefore: toleranceBefore, toleranceAfter: .zero) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.activeLoadToken == loadToken,
@@ -168,6 +174,7 @@ final class PlaybackController {
 
     func play() {
         guard let item = currentItem else { return }
+        flushPendingSkipSeekIfNeeded()
         if tapToPlaySignpost == nil && player.timeControlStatus != .playing {
             tapToPlaySignpost = PerformanceSignposts.begin(PerformanceSignposts.tapToPlay)
         }
@@ -269,8 +276,12 @@ final class PlaybackController {
         syncPositionFromPlayer()
         player.pause()
         isPlaying = false
-        persistCurrentPosition(force: true)
-        onPlaybackStateChanged?()
+        if pendingSkipTarget != nil {
+            flushPendingSkipSeekIfNeeded()
+        } else {
+            persistCurrentPosition(force: true)
+            onPlaybackStateChanged?()
+        }
     }
 
     func togglePlayPause() {
@@ -285,6 +296,7 @@ final class PlaybackController {
         activeLoadToken &+= 1
         activeSeekToken &+= 1
         activePlayToken &+= 1
+        cancelPendingSkipSeek()
         endTapToPlaySignpostIfNeeded()
         endSeekSignpostIfNeeded()
         wantsAutoplay = false
@@ -307,6 +319,10 @@ final class PlaybackController {
         let loadToken = activeLoadToken
 
         if isPlayed {
+            cancelPendingSkipSeek()
+            activeSeekToken &+= 1
+            isSeeking = false
+            endSeekSignpostIfNeeded()
             endTapToPlaySignpostIfNeeded()
             wantsAutoplay = false
             player.pause()
@@ -349,15 +365,52 @@ final class PlaybackController {
     // MARK: - Skip & Scrubbing
 
     func skipBackward(seconds: Double = 15) {
-        seek(to: position - seconds)
+        coalesceSkip(to: position - seconds)
     }
 
     func skipForward(seconds: Double = 30) {
-        seek(to: position + seconds)
+        coalesceSkip(to: position + seconds)
+    }
+
+    private func coalesceSkip(to targetSeconds: Double) {
+        guard currentItem != nil else { return }
+        let clamped = clampPosition(targetSeconds)
+        position = clamped
+        pendingSkipTarget = clamped
+        activeSeekToken &+= 1
+        endSeekSignpostIfNeeded()
+        isSeeking = true
+
+        pendingSkipSeekTask?.cancel()
+        let loadToken = activeLoadToken
+        pendingSkipSeekTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self, self.activeLoadToken == loadToken else { return }
+            self.flushPendingSkipSeekIfNeeded()
+        }
+    }
+
+    private func flushPendingSkipSeekIfNeeded() {
+        pendingSkipSeekTask?.cancel()
+        pendingSkipSeekTask = nil
+        guard let target = pendingSkipTarget else { return }
+        pendingSkipTarget = nil
+        seek(to: target)
+    }
+
+    private func cancelPendingSkipSeek() {
+        pendingSkipSeekTask?.cancel()
+        pendingSkipSeekTask = nil
+        if pendingSkipTarget != nil {
+            pendingSkipTarget = nil
+            activeSeekToken &+= 1
+            isSeeking = false
+        }
     }
 
     func seek(to targetSeconds: Double) {
-        guard currentItem != nil else { return }
+        guard let item = currentItem else { return }
+        cancelPendingSkipSeek()
         let clamped = clampPosition(targetSeconds)
         position = clamped
 
@@ -367,10 +420,11 @@ final class PlaybackController {
         isSeeking = true
 
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        let tolerance = item.isVideo ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
         endSeekSignpostIfNeeded()
         seekSignpost = PerformanceSignposts.begin(PerformanceSignposts.playbackSeek)
         onPlaybackStateChanged?()
-        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+        player.seek(to: cmTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
             Task { @MainActor [weak self] in
                 guard let self,
                       self.activeLoadToken == loadToken,
@@ -390,6 +444,7 @@ final class PlaybackController {
     }
 
     func beginScrubbing() {
+        cancelPendingSkipSeek()
         isScrubbing = true
         activeSeekToken &+= 1
         endSeekSignpostIfNeeded()
@@ -401,7 +456,8 @@ final class PlaybackController {
     }
 
     func endScrubbing(at seconds: Double) {
-        guard currentItem != nil else {
+        cancelPendingSkipSeek()
+        guard let item = currentItem else {
             isScrubbing = false
             return
         }
@@ -414,10 +470,11 @@ final class PlaybackController {
         isSeeking = true
 
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        let tolerance = item.isVideo ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
         endSeekSignpostIfNeeded()
         seekSignpost = PerformanceSignposts.begin(PerformanceSignposts.playbackSeek)
         onPlaybackStateChanged?()
-        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+        player.seek(to: cmTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
             Task { @MainActor [weak self] in
                 guard let self,
                       self.activeLoadToken == loadToken,
@@ -460,6 +517,7 @@ final class PlaybackController {
     }
 
     func handleBackgroundTransition() {
+        flushPendingSkipSeekIfNeeded()
         persistCurrentPosition(force: true, useBackgroundTask: true)
     }
 
@@ -498,6 +556,9 @@ final class PlaybackController {
         guard let finished = currentItem else { return }
         let loadToken = activeLoadToken
 
+        cancelPendingSkipSeek()
+        activeSeekToken &+= 1
+        isSeeking = false
         endTapToPlaySignpostIfNeeded()
         endSeekSignpostIfNeeded()
         wantsAutoplay = false

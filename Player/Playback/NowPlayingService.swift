@@ -16,6 +16,17 @@ protocol NowPlayingManaging: AnyObject {
 
 @MainActor
 final class NowPlayingService: NowPlayingManaging {
+    private struct PublishedSnapshot: Equatable {
+        let itemID: UUID
+        let title: String
+        let isVideo: Bool
+        let isPlaying: Bool
+        let duration: Double
+        let rate: Double
+        let artworkFile: String?
+        let hasArtwork: Bool
+    }
+
     private let artworkLoader: ArtworkLoader
     private weak var playbackController: PlaybackController?
 
@@ -23,6 +34,9 @@ final class NowPlayingService: NowPlayingManaging {
     private var cachedArtworkFile: String?
     private var cachedMediaArtwork: MPMediaItemArtwork?
     private var artworkLoadTask: Task<Void, Never>?
+    private var lastPublishedSnapshot: PublishedSnapshot?
+    private var lastPublishedPosition: Double = 0
+    private var lastPublishedTimestamp: ContinuousClock.Instant?
 
     init(artworkLoader: ArtworkLoader) {
         self.artworkLoader = artworkLoader
@@ -52,30 +66,25 @@ final class NowPlayingService: NowPlayingManaging {
             artworkLoadTask?.cancel()
             cachedArtworkFile = nil
             cachedMediaArtwork = nil
+            lastPublishedSnapshot = nil
+            lastPublishedTimestamp = nil
             center.nowPlayingInfo = nil
             return
         }
 
-        var info: [String: Any] = [
-            MPMediaItemPropertyTitle: item.title,
-            MPMediaItemPropertyPlaybackDuration: max(0, duration),
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, position),
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? rate : 0.0,
-            MPNowPlayingInfoPropertyDefaultPlaybackRate: rate,
-            MPNowPlayingInfoPropertyMediaType: item.isVideo
-                ? MPNowPlayingInfoMediaType.video.rawValue
-                : MPNowPlayingInfoMediaType.audio.rawValue
-        ]
+        let safeDuration = max(0, duration)
+        let safePosition = max(0, position)
+        var resolvedArtwork: MPMediaItemArtwork?
 
         if let artworkFile = item.artworkFile {
             if cachedArtworkFile == artworkFile, let cachedMediaArtwork {
-                info[MPMediaItemPropertyArtwork] = cachedMediaArtwork
+                resolvedArtwork = cachedMediaArtwork
             } else if let cachedImage = artworkLoader.cachedImage(for: artworkFile) {
                 artworkLoadTask?.cancel()
                 let artwork = Self.makeMediaArtwork(from: cachedImage)
                 cachedArtworkFile = artworkFile
                 cachedMediaArtwork = artwork
-                info[MPMediaItemPropertyArtwork] = artwork
+                resolvedArtwork = artwork
             } else if cachedArtworkFile != artworkFile {
                 loadArtworkAsync(filename: artworkFile, itemID: item.id)
             }
@@ -85,6 +94,49 @@ final class NowPlayingService: NowPlayingManaging {
             artworkLoadTask?.cancel()
         }
 
+        let snapshot = PublishedSnapshot(
+            itemID: item.id,
+            title: item.title,
+            isVideo: item.isVideo,
+            isPlaying: isPlaying,
+            duration: safeDuration,
+            rate: rate,
+            artworkFile: item.artworkFile,
+            hasArtwork: resolvedArtwork != nil
+        )
+        let now = ContinuousClock.now
+        if let lastSnapshot = lastPublishedSnapshot,
+           let lastTime = lastPublishedTimestamp,
+           lastSnapshot == snapshot {
+            let elapsedDuration = lastTime.duration(to: now)
+            if elapsedDuration < .milliseconds(500) {
+                let comps = elapsedDuration.components
+                let elapsedSeconds = Double(comps.seconds) + Double(comps.attoseconds) / 1e18
+                let expectedPosition = lastPublishedPosition
+                    + (lastSnapshot.isPlaying ? elapsedSeconds * lastSnapshot.rate : 0)
+                if abs(safePosition - expectedPosition) < 0.08 {
+                    return
+                }
+            }
+        }
+
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: item.title,
+            MPMediaItemPropertyPlaybackDuration: safeDuration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: safePosition,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? rate : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: rate,
+            MPNowPlayingInfoPropertyMediaType: item.isVideo
+                ? MPNowPlayingInfoMediaType.video.rawValue
+                : MPNowPlayingInfoMediaType.audio.rawValue
+        ]
+        if let resolvedArtwork {
+            info[MPMediaItemPropertyArtwork] = resolvedArtwork
+        }
+
+        lastPublishedSnapshot = snapshot
+        lastPublishedPosition = safePosition
+        lastPublishedTimestamp = now
         center.nowPlayingInfo = info
     }
 

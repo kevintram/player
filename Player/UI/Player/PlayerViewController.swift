@@ -57,7 +57,7 @@ final class PlayerViewController: UIViewController {
     private let playPauseButton = UIButton(type: .system)
     private let skipForwardButton = UIButton(type: .system)
     let toolbarView = PlayerToolbarView()
-    private let routePickerView = AVRoutePickerView()
+    private var routePickerView: AVRoutePickerView?
 
     private var pipController: AVPictureInPictureController?
     private var pipPossibleObservation: NSKeyValueObservation?
@@ -114,20 +114,34 @@ final class PlayerViewController: UIViewController {
         setupScrubber()
         setupTransport()
         setupToolbar()
-        setupPictureInPicture()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        if !isAppInBackground && environment.playbackController.currentItem?.isVideo == true {
-            videoView.attach(player: environment.playbackController.player)
+        setNeedsUpdateProperties()
+        updatePropertiesIfNeeded()
+        if !isAppInBackground {
+            if environment.playbackController.currentItem?.isVideo == true {
+                videoView.attach(player: environment.playbackController.player)
+            }
+            refreshAmbientBackdropIfNeeded()
         }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        installAirPlayPickerIfNeeded()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         // Detach only after dismissal actually completes (not during cancelled swipe-down) and PiP isn't active.
         if (isBeingDismissed || presentingViewController == nil) && !isPiPStartingOrActive {
+            if glowLoadTask != nil {
+                glowLoadTask?.cancel()
+                glowLoadTask = nil
+                currentGlowArtworkFile = nil
+            }
             videoView.detachPlayer()
         }
     }
@@ -170,10 +184,16 @@ final class PlayerViewController: UIViewController {
            environment.playbackController.currentItem?.isVideo == true {
             videoView.attach(player: environment.playbackController.player)
         }
+        if view.window != nil {
+            refreshAmbientBackdropIfNeeded()
+        }
+    }
+
+    private func refreshAmbientBackdropIfNeeded() {
         let artworkFile = environment.playbackController.currentItem?.artworkFile
         if currentGlowArtworkFile != artworkFile {
             updateAmbientBackdrop(for: artworkFile)
-        } else if let artworkFile, backdropImageView.image == nil {
+        } else if let artworkFile, backdropImageView.image == nil, glowLoadTask == nil {
             currentGlowArtworkFile = nil
             updateAmbientBackdrop(for: artworkFile)
         }
@@ -373,8 +393,8 @@ final class PlayerViewController: UIViewController {
         ])
     }
 
-    private func setupPictureInPicture() {
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+    private func setupPictureInPictureIfNeeded() {
+        guard pipController == nil, AVPictureInPictureController.isPictureInPictureSupported() else { return }
         let controller = AVPictureInPictureController(playerLayer: videoView.playerLayer)
         controller?.canStartPictureInPictureAutomaticallyFromInline = false
         controller?.delegate = self
@@ -391,6 +411,17 @@ final class PlayerViewController: UIViewController {
             }
         }
         updatePiPButtonState()
+    }
+
+    private func installAirPlayPickerIfNeeded() {
+        guard routePickerView == nil else { return }
+        let picker = AVRoutePickerView()
+        picker.tintColor = ThemeColors.primaryInk
+        picker.activeTintColor = .systemBlue
+        picker.accessibilityLabel = "AirPlay"
+        picker.prioritizesVideoDevices = environment.playbackController.currentItem?.isVideo ?? false
+        routePickerView = picker
+        toolbarView.installAirPlayPicker(picker)
     }
 
     private func updatePiPButtonState() {
@@ -536,10 +567,13 @@ final class PlayerViewController: UIViewController {
         toolbarView.onUpNextTap = { [weak self] in
             self?.presentUpNextSheet()
         }
-        routePickerView.tintColor = ThemeColors.primaryInk
-        routePickerView.activeTintColor = .systemBlue
-        routePickerView.accessibilityLabel = "AirPlay"
-        toolbarView.installAirPlayPicker(routePickerView)
+        toolbarView.onAirPlayFallbackTap = { [weak self] in
+            guard let self else { return }
+            self.installAirPlayPickerIfNeeded()
+            if let button = self.routePickerView?.subviews.compactMap({ $0 as? UIButton }).first {
+                button.sendActions(for: .touchUpInside)
+            }
+        }
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(toolbarView)
 
@@ -611,7 +645,7 @@ final class PlayerViewController: UIViewController {
     private func updateMediaPresentation(isVideo: Bool, artworkFile: String?) {
         if lastRenderedIsVideo != isVideo {
             lastRenderedIsVideo = isVideo
-            routePickerView.prioritizesVideoDevices = isVideo
+            routePickerView?.prioritizesVideoDevices = isVideo
             artworkShadowContainer.isHidden = isVideo
             videoView.isHidden = !isVideo
             pipButtonGlass.isHidden = !(isVideo && AVPictureInPictureController.isPictureInPictureSupported())
@@ -624,6 +658,7 @@ final class PlayerViewController: UIViewController {
         }
 
         if isVideo {
+            setupPictureInPictureIfNeeded()
             if !isAppInBackground {
                 videoView.attach(player: environment.playbackController.player)
             }
@@ -675,6 +710,12 @@ final class PlayerViewController: UIViewController {
                 }
             }
             return
+        }
+
+        if view.window == nil {
+            backdropImageView.layer.removeAllAnimations()
+            backdropImageView.image = nil
+            backdropImageView.alpha = 0
         }
 
         glowLoadTask = Task { @MainActor [weak self] in

@@ -249,4 +249,69 @@ struct QueueAndResumeTests {
         }
         #expect(notificationCount.withLock { $0 } == 0)
     }
+
+    @Test
+    func rapidSkipTapsUpdatePositionImmediatelyAndCoalesceSeek() async throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let dataActor = LibraryDataActor(modelContainer: container)
+        let fileStore = FakeFileStore()
+        let clock = FakeClock(now: Date(timeIntervalSince1970: 1_000))
+        let suiteName = "com.kevintram.player.skip.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let queueStore = QueueStore(dataActor: dataActor)
+
+        let record = MediaItemRecord(
+            id: UUID(),
+            relativePath: "podcast.mp3",
+            fingerprint: "fp-skip",
+            title: "Skip Test",
+            format: "MP3",
+            isVideo: false,
+            duration: 600,
+            position: 0,
+            isPlayed: false,
+            artworkFile: nil,
+            dateAdded: clock.now(),
+            importState: .ready
+        )
+        let playback = PlaybackController(
+            dataActor: dataActor,
+            fileStore: fileStore,
+            settings: SettingsStore(userDefaults: defaults),
+            clock: clock,
+            queueStore: queueStore
+        )
+        playback.load(record, autoplay: false, savePrevious: false)
+
+        var stateChanges = 0
+        playback.onPlaybackStateChanged = { stateChanges += 1 }
+
+        // Three rapid +30s taps accumulate immediately to 90s without firing 3 separate seeks.
+        playback.skipForward(seconds: 30)
+        playback.skipForward(seconds: 30)
+        playback.skipForward(seconds: 30)
+        #expect(playback.position == 90)
+        #expect(stateChanges == 0)
+
+        // After coalesce window elapses, a single seek fires (1-2 state callbacks, never 3+ separate seeks).
+        try await Task.sleep(for: .milliseconds(220))
+        #expect(stateChanges >= 1 && stateChanges <= 2)
+        #expect(playback.position == 90)
+
+        // Rapid skip interrupted by setCurrentItemPlayed(true) must not wedge seeking or retain stale skip.
+        playback.skipForward(seconds: 30)
+        await playback.setCurrentItemPlayed(true)
+        #expect(playback.position == 0)
+        #expect(playback.currentItem?.isPlayed == true)
+        try await Task.sleep(for: .milliseconds(160))
+        #expect(playback.position == 0)
+
+        // Rapid skip followed immediately by pause() flushes the skip cleanly.
+        playback.skipForward(seconds: 30)
+        let beforePause = stateChanges
+        playback.pause()
+        #expect(playback.position == 30)
+        #expect(stateChanges >= beforePause + 1)
+    }
 }
