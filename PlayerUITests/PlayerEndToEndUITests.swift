@@ -152,52 +152,83 @@ final class PlayerEndToEndUITests: XCTestCase {
         dismissStart.press(forDuration: 0.05, thenDragTo: dismissEnd)
         XCTAssertTrue(upNextHeading.waitForNonExistence(timeout: 4))
 
-        // 6. Dismiss Player -> verify Library + Mini Player UITabAccessory
+        // 6. Dismiss Player -> verify Library + floating Liquid Glass Mini Player
         XCTAssertTrue(closePlayer.waitForExistence(timeout: 3))
         closePlayer.tap()
         XCTAssertTrue(audioChip.waitForExistence(timeout: 5))
-        sleep(1)
-        capture("01_library_with_mini_player")
-
-        // 7. Open Collections tab -> verify Coming Soon & Mini Player visible
-        let collectionsTab = app.tabBars.buttons["Collections"]
-        XCTAssertTrue(collectionsTab.waitForExistence(timeout: 3))
-        collectionsTab.tap()
-        XCTAssertTrue(app.staticTexts["Coming Soon"].waitForExistence(timeout: 4))
         let miniPlayerButton = app.buttons.matching(
             NSPredicate(format: "label BEGINSWITH 'Now Playing:'")
         ).firstMatch
+        XCTAssertTrue(miniPlayerButton.waitForExistence(timeout: 4))
+        XCTAssertTrue(miniPlayerButton.isHittable)
+        sleep(1)
+        capture("01_library_with_mini_player")
+
+        // Verify tapping the floating Mini Player opens Player via .zoom and dismisses cleanly
+        miniPlayerButton.tap()
+        XCTAssertTrue(closePlayer.waitForExistence(timeout: 4))
+        closePlayer.tap()
+        XCTAssertTrue(miniPlayerButton.waitForExistence(timeout: 4))
+
+        // 7. Open Collections tab -> verify Coming Soon & Mini Player visible
+        let collectionsTab = app.tabBars.buttons["Collections"]
+        let libraryTab = app.tabBars.buttons["Library"]
+        XCTAssertTrue(collectionsTab.waitForExistence(timeout: 3))
+        collectionsTab.tap()
+        XCTAssertTrue(app.staticTexts["Coming Soon"].waitForExistence(timeout: 4))
         XCTAssertTrue(miniPlayerButton.waitForExistence(timeout: 3))
+        XCTAssertTrue(miniPlayerButton.isHittable)
         sleep(1)
         capture("08_collections")
 
+        // Verify Collections -> Search -> ✕ returns to Collections cleanly with tab bar & Mini Player intact
+        let searchTab = app.tabBars.buttons["Search"]
+        XCTAssertTrue(searchTab.waitForExistence(timeout: 3))
+        searchTab.tap()
+        let searchField = app.searchFields.firstMatch
+        XCTAssertTrue(searchField.waitForExistence(timeout: 4))
+        XCTAssertTrue(miniPlayerButton.waitForNonExistence(timeout: 3))
+        let cancelSearchButton = app.buttons["Close"]
+        let fallbackCancelButton = app.buttons["Cancel"]
+        if cancelSearchButton.waitForExistence(timeout: 2) {
+            cancelSearchButton.tap()
+        } else {
+            XCTAssertTrue(fallbackCancelButton.waitForExistence(timeout: 2))
+            fallbackCancelButton.tap()
+        }
+        XCTAssertTrue(app.staticTexts["Coming Soon"].waitForExistence(timeout: 4))
+        XCTAssertTrue(miniPlayerButton.waitForExistence(timeout: 4))
+        XCTAssertTrue(collectionsTab.waitForExistence(timeout: 3) && collectionsTab.isHittable)
+        XCTAssertTrue(libraryTab.exists && libraryTab.isHittable)
+        XCTAssertTrue(searchTab.exists && searchTab.isHittable)
+
         // Switch back to Library before opening Search so previous tab is Library
-        let libraryTab = app.tabBars.buttons["Library"]
-        XCTAssertTrue(libraryTab.waitForExistence(timeout: 3))
         libraryTab.tap()
         XCTAssertTrue(audioChip.waitForExistence(timeout: 4))
 
         // 8. Open Photos-style Search -> verify Recently Played, auto-focused bottom search bar & hidden mini player
-        let searchTab = app.tabBars.buttons["Search"]
         XCTAssertTrue(searchTab.waitForExistence(timeout: 3))
         searchTab.tap()
 
-        let searchField = app.searchFields.firstMatch
         XCTAssertTrue(searchField.waitForExistence(timeout: 4))
         XCTAssertTrue(app.staticTexts["Recently Played"].waitForExistence(timeout: 4))
         XCTAssertTrue(miniPlayerButton.waitForNonExistence(timeout: 3))
         sleep(1)
         capture("07a_search_opened")
 
-        // Verify tapping ✕ dismisses Search back to Library and restores the Mini Player
-        let cancelSearchButton = app.buttons["Close"]
+        // Verify tapping ✕ dismisses Search back to Library and restores tab bar + Mini Player
         if cancelSearchButton.waitForExistence(timeout: 2) {
             cancelSearchButton.tap()
         } else {
-            app.buttons["Cancel"].tap()
+            XCTAssertTrue(fallbackCancelButton.waitForExistence(timeout: 2))
+            fallbackCancelButton.tap()
         }
         XCTAssertTrue(audioChip.waitForExistence(timeout: 4))
         XCTAssertTrue(miniPlayerButton.waitForExistence(timeout: 4))
+        XCTAssertTrue(miniPlayerButton.isHittable)
+        XCTAssertTrue(libraryTab.exists && libraryTab.isHittable)
+        XCTAssertTrue(collectionsTab.exists && collectionsTab.isHittable)
+        XCTAssertTrue(searchTab.exists && searchTab.isHittable)
 
         // Re-open Search and filter
         XCTAssertTrue(searchTab.waitForExistence(timeout: 3))

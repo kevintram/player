@@ -1,14 +1,16 @@
 import UIKit
 
 final class MiniPlayerAccessoryView: UIView, UIGestureRecognizerDelegate {
+    private let glassView: UIVisualEffectView = {
+        let effect = UIGlassEffect(style: .regular)
+        effect.isInteractive = true
+        let view = UIVisualEffectView(effect: effect)
+        view.cornerConfiguration = .capsule()
+        return view
+    }()
     private let artworkView = ArtworkTileView(cornerRadius: 8)
     private let titleLabel = UILabel()
     private let playPauseButton = UIButton(type: .system)
-
-    private var artworkWidthConstraint: NSLayoutConstraint?
-    private var artworkHeightConstraint: NSLayoutConstraint?
-    private var leadingConstraint: NSLayoutConstraint?
-    private var trailingConstraint: NSLayoutConstraint?
 
     var onTapOpenPlayer: (() -> Void)?
     var onTogglePlayPause: (() -> Void)?
@@ -16,9 +18,6 @@ final class MiniPlayerAccessoryView: UIView, UIGestureRecognizerDelegate {
     override init(frame: CGRect) {
         super.init(frame: frame)
         setupViews()
-        registerForTraitChanges([UITraitTabAccessoryEnvironment.self]) { (self: Self, _) in
-            self.updateForAccessoryEnvironment()
-        }
     }
 
     @available(*, unavailable)
@@ -27,15 +26,23 @@ final class MiniPlayerAccessoryView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func setupViews() {
+        cornerConfiguration = .capsule()
+
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
         tap.delegate = self
         addGestureRecognizer(tap)
 
+        glassView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glassView)
+
+        let content = glassView.contentView
+
         artworkView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(artworkView)
+        content.addSubview(artworkView)
 
         titleLabel.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(
-            for: .systemFont(ofSize: 15, weight: .bold)
+            for: .systemFont(ofSize: 15, weight: .bold),
+            maximumPointSize: 22
         )
         titleLabel.adjustsFontForContentSizeCategory = true
         titleLabel.textColor = ThemeColors.primaryInk
@@ -44,57 +51,44 @@ final class MiniPlayerAccessoryView: UIView, UIGestureRecognizerDelegate {
         titleLabel.isAccessibilityElement = true
         titleLabel.accessibilityTraits = .button
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(titleLabel)
+        content.addSubview(titleLabel)
 
         playPauseButton.tintColor = ThemeColors.primaryInk
         playPauseButton.addAction(UIAction { [weak self] _ in
             self?.onTogglePlayPause?()
         }, for: .touchUpInside)
         playPauseButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(playPauseButton)
+        content.addSubview(playPauseButton)
 
-        let artW = artworkView.widthAnchor.constraint(equalToConstant: 36)
-        let artH = artworkView.heightAnchor.constraint(equalToConstant: 36)
-        let lead = artworkView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12)
-        let trail = playPauseButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
-        let minHeight = heightAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        let minHeight = heightAnchor.constraint(greaterThanOrEqualToConstant: 52)
         minHeight.priority = UILayoutPriority(999)
-
-        artworkWidthConstraint = artW
-        artworkHeightConstraint = artH
-        leadingConstraint = lead
-        trailingConstraint = trail
 
         NSLayoutConstraint.activate([
             minHeight,
-            artW,
-            artH,
-            lead,
-            artworkView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            artworkView.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 6),
-            artworkView.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -6),
+
+            glassView.topAnchor.constraint(equalTo: topAnchor),
+            glassView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glassView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glassView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            artworkView.widthAnchor.constraint(equalToConstant: 36),
+            artworkView.heightAnchor.constraint(equalToConstant: 36),
+            artworkView.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            artworkView.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            artworkView.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: 8),
+            artworkView.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -8),
 
             titleLabel.leadingAnchor.constraint(equalTo: artworkView.trailingAnchor, constant: 10),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: playPauseButton.leadingAnchor, constant: -8),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.trailingAnchor.constraint(equalTo: playPauseButton.leadingAnchor, constant: -8),
+            titleLabel.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            titleLabel.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: 8),
+            titleLabel.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -8),
 
             playPauseButton.widthAnchor.constraint(equalToConstant: 44),
             playPauseButton.heightAnchor.constraint(equalToConstant: 44),
-            trail,
-            playPauseButton.centerYAnchor.constraint(equalTo: centerYAnchor)
+            playPauseButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -6),
+            playPauseButton.centerYAnchor.constraint(equalTo: content.centerYAnchor)
         ])
-
-        updateForAccessoryEnvironment()
-    }
-
-    private func updateForAccessoryEnvironment() {
-        let isInline = (traitCollection.tabAccessoryEnvironment == .inline)
-        let artSize: CGFloat = isInline ? 28 : 36
-        artworkWidthConstraint?.constant = artSize
-        artworkHeightConstraint?.constant = artSize
-        artworkView.cornerRadius = isInline ? 6 : 8
-        leadingConstraint?.constant = isInline ? 8 : 12
-        trailingConstraint?.constant = isInline ? -2 : -6
     }
 
     func configure(item: MediaItemRecord, isPlaying: Bool, loader: ArtworkLoader) {

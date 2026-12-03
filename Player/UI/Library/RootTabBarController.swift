@@ -9,7 +9,8 @@ final class RootTabBarController: UITabBarController {
     private var collectionsTab: UITab!
     private var searchTab: UISearchTab!
     private let miniPlayerView = MiniPlayerAccessoryView()
-    private var miniPlayerAccessory: UITabAccessory?
+    private var isMiniPlayerVisible = false
+    private var visibilityAnimationGeneration = 0
     private weak var presentedPlayer: PlayerViewController?
     private var activePiPPlayer: PlayerViewController?
 
@@ -64,7 +65,9 @@ final class RootTabBarController: UITabBarController {
         searchTab.automaticallyActivatesSearch = true
         self.searchTab = searchTab
 
+        tabBarMinimizeBehavior = .never
         tabs = [libTab, collTab, searchTab]
+        setupMiniPlayer()
         selectedTab = libTab
 
         Task { @MainActor [weak self] in
@@ -92,16 +95,89 @@ final class RootTabBarController: UITabBarController {
         updateMiniPlayerVisibility()
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if let miniIndex = view.subviews.firstIndex(of: miniPlayerView),
+           let tabIndex = view.subviews.firstIndex(of: tabBar),
+           miniIndex != tabIndex - 1 {
+            view.insertSubview(miniPlayerView, belowSubview: tabBar)
+        }
+        updateChildBottomInsets()
+    }
+
+    private func setupMiniPlayer() {
+        miniPlayerView.translatesAutoresizingMaskIntoConstraints = false
+        miniPlayerView.alpha = 0
+        miniPlayerView.isHidden = true
+        miniPlayerView.isUserInteractionEnabled = false
+        if tabBar.superview === view {
+            view.insertSubview(miniPlayerView, belowSubview: tabBar)
+        } else {
+            view.addSubview(miniPlayerView)
+        }
+
+        NSLayoutConstraint.activate([
+            miniPlayerView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            miniPlayerView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            miniPlayerView.bottomAnchor.constraint(equalTo: tabBar.topAnchor, constant: -8)
+        ])
+    }
+
+    private func updateChildBottomInsets() {
+        let hasItem = environment.playbackController.currentItem != nil
+        let measuredHeight = miniPlayerView.bounds.height > 0 ? miniPlayerView.bounds.height : 52
+        let bottomExtra: CGFloat = hasItem ? ceil(measuredHeight) + 16 : 0
+        if libraryViewController.additionalSafeAreaInsets.bottom != bottomExtra {
+            libraryViewController.additionalSafeAreaInsets.bottom = bottomExtra
+        }
+        if collectionsViewController.additionalSafeAreaInsets.bottom != bottomExtra {
+            collectionsViewController.additionalSafeAreaInsets.bottom = bottomExtra
+        }
+    }
+
     private func updateMiniPlayerVisibility() {
-        let shouldShow = environment.playbackController.currentItem != nil && selectedTab !== searchTab
+        updateChildBottomInsets()
+
+        let hasItem = environment.playbackController.currentItem != nil
+        let shouldShow = hasItem && selectedTab !== searchTab
+        guard shouldShow != isMiniPlayerVisible else { return }
+        isMiniPlayerVisible = shouldShow
+        visibilityAnimationGeneration &+= 1
+        let generation = visibilityAnimationGeneration
+
+        let animated = view.window != nil
         if shouldShow {
-            if bottomAccessory == nil {
-                let accessory = miniPlayerAccessory ?? UITabAccessory(contentView: miniPlayerView)
-                miniPlayerAccessory = accessory
-                setBottomAccessory(accessory, animated: view.window != nil)
+            miniPlayerView.isHidden = false
+            miniPlayerView.isUserInteractionEnabled = true
+            if animated {
+                UIView.animate(
+                    withDuration: 0.22,
+                    delay: 0,
+                    options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]
+                ) {
+                    self.miniPlayerView.alpha = 1
+                }
+            } else {
+                miniPlayerView.alpha = 1
             }
-        } else if bottomAccessory != nil {
-            setBottomAccessory(nil, animated: view.window != nil)
+        } else {
+            miniPlayerView.isUserInteractionEnabled = false
+            if animated {
+                UIView.animate(
+                    withDuration: 0.16,
+                    delay: 0,
+                    options: [.beginFromCurrentState, .curveEaseIn]
+                ) {
+                    self.miniPlayerView.alpha = 0
+                } completion: { _ in
+                    if self.visibilityAnimationGeneration == generation && !self.isMiniPlayerVisible {
+                        self.miniPlayerView.isHidden = true
+                    }
+                }
+            } else {
+                miniPlayerView.alpha = 0
+                miniPlayerView.isHidden = true
+            }
         }
     }
 
@@ -191,7 +267,13 @@ final class RootTabBarController: UITabBarController {
             return playerVC.allowsInteractiveDismiss(at: context.location)
         }
         playerVC.preferredTransition = .zoom(options: zoomOptions) { [weak self] _ in
-            guard let self, self.miniPlayerView.window != nil else { return nil }
+            guard let self,
+                  self.environment.playbackController.currentItem != nil,
+                  self.isMiniPlayerVisible,
+                  self.miniPlayerView.window != nil,
+                  !self.miniPlayerView.isHidden else {
+                return nil
+            }
             return self.miniPlayerView
         }
         presentedPlayer = playerVC
@@ -290,13 +372,21 @@ final class RootTabBarController: UITabBarController {
             )
             return
         }
-        let extraOffset: CGFloat = bottomAccessory != nil ? 76 : 14
-        ToastView.show(
-            message: message,
-            in: view,
-            above: tabBar.topAnchor,
-            bottomOffset: extraOffset
-        )
+        if isMiniPlayerVisible {
+            ToastView.show(
+                message: message,
+                in: view,
+                above: miniPlayerView.topAnchor,
+                bottomOffset: 12
+            )
+        } else {
+            ToastView.show(
+                message: message,
+                in: view,
+                above: tabBar.topAnchor,
+                bottomOffset: 14
+            )
+        }
     }
 }
 
