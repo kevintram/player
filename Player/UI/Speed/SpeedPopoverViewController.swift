@@ -58,7 +58,7 @@ final class SpeedPopoverViewController: UIViewController {
             self.playbackController.setSpeed(self.playbackController.rate + 0.1)
         }
 
-        readoutLabel.font = .monospacedDigitSystemFont(ofSize: 36, weight: .light)
+        readoutLabel.font = .monospacedDigitSystemFont(ofSize: 36, weight: .semibold)
         readoutLabel.textColor = ThemeColors.primaryInk
         readoutLabel.textAlignment = .center
 
@@ -126,7 +126,15 @@ final class SpeedPopoverViewController: UIViewController {
     }
 
     private func updateUI(for speed: Double) {
-        readoutLabel.text = DurationFormatter.formatSpeed(speed)
+        let formatted = DurationFormatter.formatSpeed(speed)
+        readoutLabel.attributedText = NSAttributedString(
+            string: formatted,
+            attributes: [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 36, weight: .semibold),
+                .foregroundColor: ThemeColors.primaryInk,
+                .kern: -1.2
+            ]
+        )
         decrementButton.isEnabled = speed > SettingsStore.minSpeed + 0.01
         incrementButton.isEnabled = speed < SettingsStore.maxSpeed - 0.01
 

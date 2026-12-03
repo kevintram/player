@@ -10,7 +10,9 @@ final class PlayerViewController: UIViewController {
 
     private let environment: AppEnvironment
 
-    private let glowImageView = UIImageView()
+    private let backdropBaseGradient = CAGradientLayer()
+    private let backdropImageView = UIImageView()
+    private let backdropScrimGradient = CAGradientLayer()
     private let dismissButtonGlass = GlassFactory.makeGlassView(style: .regular, cornerRadius: 20, interactive: true)
     private let dismissButton = UIButton(type: .system)
     private let moreButtonGlass = GlassFactory.makeGlassView(style: .regular, cornerRadius: 20, interactive: true)
@@ -67,8 +69,11 @@ final class PlayerViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = ThemeColors.background
-        setupAmbientGlow()
+        // Like Apple Podcasts, the full Player always presents crisp light controls & glass
+        // over a full-bleed artwork-tinted dark backdrop regardless of Library appearance.
+        overrideUserInterfaceStyle = .dark
+        view.backgroundColor = UIColor(white: 0.11, alpha: 1)
+        setupAmbientBackdrop()
         setupTopBar()
         setupMediaArea()
         setupTrackInfo()
@@ -76,10 +81,6 @@ final class PlayerViewController: UIViewController {
         setupTransport()
         setupToolbar()
         setupPictureInPicture()
-
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
-            self.updateAmbientGlowOpacity()
-        }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -136,9 +137,9 @@ final class PlayerViewController: UIViewController {
             videoView.attach(player: environment.playbackController.player)
         }
         if let artworkFile = environment.playbackController.currentItem?.artworkFile,
-           currentGlowArtworkFile != artworkFile || glowImageView.image == nil {
+           currentGlowArtworkFile != artworkFile || backdropImageView.image == nil {
             currentGlowArtworkFile = nil
-            updateAmbientGlow(for: artworkFile)
+            updateAmbientBackdrop(for: artworkFile)
         }
     }
 
@@ -153,40 +154,55 @@ final class PlayerViewController: UIViewController {
 
     // MARK: - Setup
 
-    private func setupAmbientGlow() {
-        glowImageView.contentMode = .scaleAspectFill
-        glowImageView.clipsToBounds = true
-        glowImageView.isUserInteractionEnabled = false
-        glowImageView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(glowImageView)
-        updateAmbientGlowOpacity()
-
-        let fadeMask = CAGradientLayer()
-        fadeMask.colors = [
-            UIColor.black.cgColor,
-            UIColor.black.withAlphaComponent(0.72).cgColor,
-            UIColor.black.withAlphaComponent(0.22).cgColor,
-            UIColor.clear.cgColor
+    private func setupAmbientBackdrop() {
+        backdropBaseGradient.colors = [
+            UIColor(white: 0.20, alpha: 1).cgColor,
+            UIColor(white: 0.12, alpha: 1).cgColor,
+            UIColor(white: 0.08, alpha: 1).cgColor
         ]
-        fadeMask.locations = [0, 0.34, 0.66, 0.96]
-        glowImageView.layer.mask = fadeMask
+        backdropBaseGradient.locations = [0, 0.55, 1.0]
+        view.layer.addSublayer(backdropBaseGradient)
+
+        backdropImageView.contentMode = .scaleAspectFill
+        backdropImageView.clipsToBounds = true
+        backdropImageView.isUserInteractionEnabled = false
+        backdropImageView.alpha = 0
+        backdropImageView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(backdropImageView)
+
+        backdropScrimGradient.locations = [0, 0.52, 1.0]
+        applyBackdropScrim(luminance: 0.45)
+        view.layer.addSublayer(backdropScrimGradient)
 
         NSLayoutConstraint.activate([
-            glowImageView.topAnchor.constraint(equalTo: view.topAnchor),
-            glowImageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            glowImageView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            glowImageView.heightAnchor.constraint(equalTo: view.heightAnchor, multiplier: 0.78)
+            backdropImageView.topAnchor.constraint(equalTo: view.topAnchor),
+            backdropImageView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdropImageView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            backdropImageView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
     }
 
-    private func updateAmbientGlowOpacity() {
-        let isDark = traitCollection.userInterfaceStyle == .dark
-        glowImageView.alpha = isDark ? 0.38 : 0.28
+    private func applyBackdropScrim(luminance: CGFloat) {
+        let clamped = min(max(luminance, 0), 1)
+        // Adaptive darkening keeps white controls crisp on bright artwork while keeping
+        // deep artwork rich and vibrant like Apple Podcasts.
+        let topAlpha = 0.22 + clamped * 0.34
+        let midAlpha = 0.34 + clamped * 0.34
+        let bottomAlpha = 0.52 + clamped * 0.28
+        backdropScrimGradient.colors = [
+            UIColor.black.withAlphaComponent(topAlpha).cgColor,
+            UIColor.black.withAlphaComponent(midAlpha).cgColor,
+            UIColor.black.withAlphaComponent(bottomAlpha).cgColor
+        ]
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        glowImageView.layer.mask?.frame = glowImageView.bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdropBaseGradient.frame = view.bounds
+        backdropScrimGradient.frame = view.bounds
+        CATransaction.commit()
     }
 
     private func setupTopBar() {
@@ -509,7 +525,7 @@ final class PlayerViewController: UIViewController {
         rate: Double
     ) {
         updateMediaPresentation(isVideo: item.isVideo, artworkFile: item.artworkFile)
-        updateAmbientGlow(for: item.artworkFile)
+        updateAmbientBackdrop(for: item.artworkFile)
 
         titleLabel.text = item.title
         formatLabel.text = item.format
@@ -561,15 +577,26 @@ final class PlayerViewController: UIViewController {
         }
     }
 
-    private func updateAmbientGlow(for artworkFile: String?) {
+    private struct RenderedBackdrop: Sendable {
+        let image: UIImage
+        let luminance: CGFloat
+    }
+
+    private func updateAmbientBackdrop(for artworkFile: String?) {
         guard !isAppInBackground else { return }
         guard currentGlowArtworkFile != artworkFile else { return }
         currentGlowArtworkFile = artworkFile
         glowLoadTask?.cancel()
 
         guard let artworkFile else {
-            glowImageView.image = nil
-            glowImageView.isHidden = true
+            applyBackdropScrim(luminance: 0.25)
+            UIView.animate(withDuration: 0.3) {
+                self.backdropImageView.alpha = 0
+            } completion: { _ in
+                if self.currentGlowArtworkFile == nil {
+                    self.backdropImageView.image = nil
+                }
+            }
             return
         }
 
@@ -583,34 +610,63 @@ final class PlayerViewController: UIViewController {
             }
             guard !Task.isCancelled, self.currentGlowArtworkFile == artworkFile else { return }
             guard let sourceImage else {
-                self.glowImageView.image = nil
-                self.glowImageView.isHidden = true
+                self.backdropImageView.image = nil
+                self.backdropImageView.alpha = 0
                 return
             }
 
-            let blurred = await Task.detached(priority: .userInitiated) {
-                Self.makeBlurredAmbientImage(from: sourceImage)
+            let rendered = await Task.detached(priority: .userInitiated) {
+                Self.makeBackdrop(from: sourceImage)
             }.value
             guard !Task.isCancelled, self.currentGlowArtworkFile == artworkFile else { return }
-            self.glowImageView.image = blurred
-            self.glowImageView.isHidden = (blurred == nil)
+            guard let rendered else {
+                self.backdropImageView.image = nil
+                self.backdropImageView.alpha = 0
+                return
+            }
+
+            self.applyBackdropScrim(luminance: rendered.luminance)
+            UIView.transition(
+                with: self.backdropImageView,
+                duration: 0.32,
+                options: .transitionCrossDissolve
+            ) {
+                self.backdropImageView.image = rendered.image
+                self.backdropImageView.alpha = 1
+            }
         }
     }
 
-    private nonisolated static func makeBlurredAmbientImage(from image: UIImage) -> UIImage? {
+    private nonisolated static func makeBackdrop(from image: UIImage) -> RenderedBackdrop? {
         guard let ciImage = CIImage(image: image) else { return nil }
         let extent = ciImage.extent
         guard extent.width > 0, extent.height > 0 else { return nil }
 
-        // Downsample before Gaussian blur so ambient glow is silky smooth and near-zero cost.
+        // Measure average relative luminance so the dark scrim adapts cleanly to bright vs dark art.
+        let luminance = averageLuminance(of: ciImage)
+
+        // Downsample, gently enrich saturation, and heavily Gaussian-blur to create an
+        // Apple Podcasts-style full-bleed color wash from the artwork.
         let targetSide: CGFloat = 96
         let scale = min(targetSide / extent.width, targetSide / extent.height, 1.0)
         let scaled = ciImage
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             .clampedToExtent()
+
+        let colorAdjusted: CIImage
+        if let controls = CIFilter(name: "CIColorControls") {
+            controls.setValue(scaled, forKey: kCIInputImageKey)
+            controls.setValue(1.32, forKey: kCIInputSaturationKey)
+            controls.setValue(-0.04, forKey: kCIInputBrightnessKey)
+            controls.setValue(1.06, forKey: kCIInputContrastKey)
+            colorAdjusted = controls.outputImage ?? scaled
+        } else {
+            colorAdjusted = scaled
+        }
+
         let blur = CIFilter(name: "CIGaussianBlur")
-        blur?.setValue(scaled, forKey: kCIInputImageKey)
-        blur?.setValue(18.0, forKey: kCIInputRadiusKey)
+        blur?.setValue(colorAdjusted, forKey: kCIInputImageKey)
+        blur?.setValue(24.0, forKey: kCIInputRadiusKey)
 
         let cropRect = CGRect(
             x: 0,
@@ -622,7 +678,30 @@ final class PlayerViewController: UIViewController {
               let rendered = ambientCIContext.createCGImage(output, from: cropRect) else {
             return nil
         }
-        return UIImage(cgImage: rendered, scale: 1, orientation: image.imageOrientation)
+        let uiImage = UIImage(cgImage: rendered, scale: 1, orientation: image.imageOrientation)
+        return RenderedBackdrop(image: uiImage, luminance: luminance)
+    }
+
+    private nonisolated static func averageLuminance(of ciImage: CIImage) -> CGFloat {
+        let extent = ciImage.extent
+        guard let filter = CIFilter(name: "CIAreaAverage") else { return 0.45 }
+        filter.setValue(ciImage, forKey: kCIInputImageKey)
+        filter.setValue(CIVector(cgRect: extent), forKey: kCIInputExtentKey)
+        guard let output = filter.outputImage else { return 0.45 }
+
+        var bitmap = [UInt8](repeating: 0, count: 4)
+        ambientCIContext.render(
+            output,
+            toBitmap: &bitmap,
+            rowBytes: 4,
+            bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+            format: .RGBA8,
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+        let r = CGFloat(bitmap[0]) / 255.0
+        let g = CGFloat(bitmap[1]) / 255.0
+        let b = CGFloat(bitmap[2]) / 255.0
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
     private func updateMoreMenu(for item: MediaItemRecord) {
@@ -665,6 +744,7 @@ final class PlayerViewController: UIViewController {
     private func presentSpeedPopover() {
         guard presentedViewController == nil else { return }
         let popoverVC = SpeedPopoverViewController(playbackController: environment.playbackController)
+        popoverVC.overrideUserInterfaceStyle = .dark
         popoverVC.onDismiss = { [weak self] in
             self?.toolbarView.isSpeedActive = false
         }
@@ -682,6 +762,7 @@ final class PlayerViewController: UIViewController {
     private func presentUpNextSheet() {
         guard presentedViewController == nil else { return }
         let upNextVC = UpNextViewController(environment: environment)
+        upNextVC.overrideUserInterfaceStyle = .dark
         upNextVC.onSelectEntry = { [weak self, weak upNextVC] entry in
             guard let self else { return }
             Task { @MainActor in
