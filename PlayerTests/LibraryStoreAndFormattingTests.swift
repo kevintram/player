@@ -175,4 +175,47 @@ struct LibraryStoreAndFormattingTests {
         await store.reload()
         #expect(store.recentlyPlayed(limit: 3).map(\.title) == ["Track 1", "Track 4", "Track 3"])
     }
+
+    @Test
+    func dataActorRunsOffMainThreadAndHandlesBatchedPlaceholdersFingerprintsAndChunkedDeletes() async throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let dataActor = LibraryDataActor(modelContainer: container)
+
+        // Verify executor runs off main thread when called from @MainActor.
+        let ranOnMain = await dataActor.isExecutingOnMainThreadForTesting()
+        #expect(!ranOnMain)
+
+        // Batch insert >200 placeholders to exercise chunked delete boundary (chunkSize == 200).
+        let count = 250
+        let now = Date(timeIntervalSince1970: 1_000)
+        var seeds: [PlaceholderSeed] = []
+        for idx in 0..<count {
+            seeds.append(
+                PlaceholderSeed(
+                    id: UUID(),
+                    relativePath: "file-\(idx).mp3",
+                    fingerprint: "fp-batch-\(idx)",
+                    title: "Batch \(idx)",
+                    format: "MP3",
+                    isVideo: false,
+                    dateAdded: now.addingTimeInterval(Double(idx)),
+                    importState: idx == 0 ? .ready : .waiting
+                )
+            )
+        }
+        try await dataActor.insertPlaceholders(seeds)
+
+        let all = try await dataActor.fetchAllLibraryRecords()
+        #expect(all.count == count)
+
+        // Only .ready items match containsReadyFingerprint; .waiting and empty strings do not.
+        #expect(try await dataActor.containsReadyFingerprint("fp-batch-0") == true)
+        #expect(try await dataActor.containsReadyFingerprint("fp-batch-1") == false)
+        #expect(try await dataActor.containsReadyFingerprint("") == false)
+        #expect(try await dataActor.containsReadyFingerprint("nonexistent") == false)
+
+        // Chunked delete removes all 250 rows in a single transaction.
+        try await dataActor.deleteItems(ids: seeds.map(\.id))
+        #expect(try await dataActor.fetchAllLibraryRecords().isEmpty)
+    }
 }

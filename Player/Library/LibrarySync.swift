@@ -229,17 +229,33 @@ actor LibrarySync {
             }
         }
 
-        // 5. Remove MediaItems (and cascaded QueueEntry rows) whose files are gone, then clean up artwork.
+        // 5. Remove MediaItems (and cascaded QueueEntry rows) whose files are gone in one batch, then clean up artwork.
+        let toRemove = missingSnapshots.filter { !matchedMissingIDs.contains($0.id) }
         var removedIDs: [UUID] = []
-        for snapshot in missingSnapshots where !matchedMissingIDs.contains(snapshot.id) {
+        if !toRemove.isEmpty {
             do {
-                try await dataActor.deleteItem(id: snapshot.id)
-                if let artworkFile = snapshot.artworkFile {
-                    try? fileStore.deleteArtwork(filename: artworkFile)
+                try await dataActor.deleteItems(ids: toRemove.map(\.id))
+                removedIDs = toRemove.map(\.id)
+                for snapshot in toRemove {
+                    if let artworkFile = snapshot.artworkFile {
+                        try? fileStore.deleteArtwork(filename: artworkFile)
+                    }
                 }
-                removedIDs.append(snapshot.id)
             } catch {
-                continue
+                // Fall back to per-item deletion if batch delete fails on multiple items.
+                if toRemove.count > 1 {
+                    for snapshot in toRemove {
+                        do {
+                            try await dataActor.deleteItem(id: snapshot.id)
+                            if let artworkFile = snapshot.artworkFile {
+                                try? fileStore.deleteArtwork(filename: artworkFile)
+                            }
+                            removedIDs.append(snapshot.id)
+                        } catch {
+                            continue
+                        }
+                    }
+                }
             }
         }
 

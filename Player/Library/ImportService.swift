@@ -135,15 +135,6 @@ actor ImportService {
     }
 
     private func performImportFiles(urls: [URL]) async -> ImportBatchResult {
-
-        let persistedFingerprints: Set<String>
-        do {
-            persistedFingerprints = try await dataActor.existingFingerprints()
-        } catch {
-            let failures = urls.map { ImportFailure(filename: $0.lastPathComponent, reason: .unreadableFile) }
-            return ImportBatchResult(importedIDs: [], skippedDuplicates: 0, failures: failures)
-        }
-
         var importedIDs: [UUID] = []
         var skippedDuplicates = 0
         var failures: [ImportFailure] = []
@@ -156,9 +147,10 @@ actor ImportService {
         }
 
         var queued: [QueuedFile] = []
+        var seeds: [PlaceholderSeed] = []
         let baseDate = clock.now()
 
-        // First validate types and insert placeholders so picked files appear at the top immediately.
+        // First validate types and insert placeholders in a single batched transaction so picked files appear immediately.
         for (index, url) in urls.enumerated() {
             let filename = url.lastPathComponent
             guard let format = SupportedMediaFormat(url: url) else {
@@ -176,8 +168,8 @@ actor ImportService {
             let timestamp = baseDate.addingTimeInterval(Double(urls.count - index) * 0.001)
             let initialState: ImportState = queued.isEmpty ? .importing(0) : .waiting
 
-            do {
-                try await dataActor.insertPlaceholder(
+            seeds.append(
+                PlaceholderSeed(
                     id: id,
                     relativePath: "",
                     fingerprint: "",
@@ -187,18 +179,28 @@ actor ImportService {
                     dateAdded: timestamp,
                     importState: initialState
                 )
-                activeItemIDs.insert(id)
-                queued.append(QueuedFile(id: id, url: url, format: format, fallbackTitle: fallbackTitle))
+            )
+            queued.append(QueuedFile(id: id, url: url, format: format, fallbackTitle: fallbackTitle))
+        }
+
+        if !seeds.isEmpty {
+            // Register active IDs before suspending so a concurrent LibrarySync never purges the batch as orphans.
+            for entry in queued {
+                activeItemIDs.insert(entry.id)
+            }
+            do {
+                try await dataActor.insertPlaceholders(seeds)
+                onLibraryChanged()
             } catch {
-                failures.append(ImportFailure(filename: filename, reason: .unreadableFile))
+                for entry in queued {
+                    activeItemIDs.remove(entry.id)
+                    failures.append(ImportFailure(filename: entry.url.lastPathComponent, reason: ImportFailureReason.from(error)))
+                }
+                queued.removeAll()
             }
         }
 
-        if !queued.isEmpty {
-            onLibraryChanged()
-        }
-
-        var knownFingerprints = persistedFingerprints
+        var knownFingerprints = Set<String>()
 
         for (index, entry) in queued.enumerated() {
             if Task.isCancelled {
@@ -234,11 +236,14 @@ actor ImportService {
                 continue
             }
 
-            // Re-check latest persisted + in-flight fingerprints so concurrent batches never duplicate.
-            let latestPersisted = (try? await dataActor.existingFingerprints()) ?? knownFingerprints
-            knownFingerprints.formUnion(latestPersisted)
+            // Re-check persisted fingerprints via an indexed O(log N) lookup so concurrent batches never duplicate.
+            var isDuplicate = knownFingerprints.contains(fingerprint) || inFlightFingerprints.contains(fingerprint)
+            if !isDuplicate, (try? await dataActor.containsReadyFingerprint(fingerprint)) == true {
+                knownFingerprints.insert(fingerprint)
+                isDuplicate = true
+            }
 
-            if knownFingerprints.contains(fingerprint) || inFlightFingerprints.contains(fingerprint) {
+            if isDuplicate {
                 activeItemIDs.remove(entry.id)
                 try? await dataActor.deleteItem(id: entry.id)
                 onLibraryChanged()

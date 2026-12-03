@@ -15,6 +15,10 @@ enum ImportState: Equatable, Hashable, Sendable {
 
 @Model
 final class MediaItem {
+    #Index<MediaItem>([\.fingerprint, \.importStatusRaw], [\.dateAdded])
+
+    static let readyStatusRaw = "ready"
+
     @Attribute(.unique) var id: UUID
     var relativePath: String
     var fingerprint: String

@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import SwiftData
 
@@ -9,34 +10,75 @@ struct MediaItemSyncSnapshot: Sendable {
     let importState: ImportState
 }
 
-/// Serialized off-main-actor SwiftData writer/reader using a fresh `ModelContext`
-/// per operation so cross-context stale objects can never accumulate.
+struct PlaceholderSeed: Sendable {
+    let id: UUID
+    let relativePath: String
+    let fingerprint: String
+    let title: String
+    let format: String
+    let isVideo: Bool
+    let dateAdded: Date
+    let importState: ImportState
+}
+
+/// Serialized off-main-thread SwiftData actor backed by a dedicated `DispatchSerialQueue`
+/// `SerialExecutor` so `@MainActor` callers never execute or block on the main thread
+/// (avoiding `@ModelActor`'s synchronous `DefaultSerialModelExecutor` behavior).
 actor LibraryDataActor {
-    private let modelContainer: ModelContainer
+    private let executor: DispatchSerialQueue
+    private let modelContext: ModelContext
+
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+        executor.asUnownedSerialExecutor()
+    }
 
     init(modelContainer: ModelContainer) {
-        self.modelContainer = modelContainer
-    }
-
-    private func makeContext() -> ModelContext {
+        self.executor = DispatchSerialQueue(
+            label: "com.kevintram.player.librarydata",
+            qos: .userInitiated
+        )
         let context = ModelContext(modelContainer)
         context.autosaveEnabled = false
-        return context
+        self.modelContext = context
     }
 
-    func existingFingerprints() throws -> Set<String> {
-        let context = makeContext()
-        let items = try context.fetch(FetchDescriptor<MediaItem>())
-        var result = Set<String>()
-        for item in items where !item.fingerprint.isEmpty && item.importState == .ready {
-            result.insert(item.fingerprint)
+    /// Runs a mutating block and guarantees uncommitted changes are rolled back on any thrown error.
+    private func performWrite<T>(_ body: () throws -> T) throws -> T {
+        defer {
+            if modelContext.hasChanges {
+                modelContext.rollback()
+            }
+        }
+        let result = try body()
+        if modelContext.hasChanges {
+            try modelContext.save()
         }
         return result
     }
 
+    func existingFingerprints() throws -> Set<String> {
+        let readyRaw = MediaItem.readyStatusRaw
+        let predicate = #Predicate<MediaItem> {
+            $0.importStatusRaw == readyRaw && $0.fingerprint != ""
+        }
+        var descriptor = FetchDescriptor<MediaItem>(predicate: predicate)
+        descriptor.propertiesToFetch = [\.fingerprint]
+        let items = try modelContext.fetch(descriptor)
+        return Set(items.map(\.fingerprint))
+    }
+
+    func containsReadyFingerprint(_ fingerprint: String) throws -> Bool {
+        guard !fingerprint.isEmpty else { return false }
+        let readyRaw = MediaItem.readyStatusRaw
+        let predicate = #Predicate<MediaItem> {
+            $0.fingerprint == fingerprint && $0.importStatusRaw == readyRaw
+        }
+        let descriptor = FetchDescriptor<MediaItem>(predicate: predicate)
+        return try modelContext.fetchCount(descriptor) > 0
+    }
+
     func allItemSnapshots() throws -> [MediaItemSyncSnapshot] {
-        let context = makeContext()
-        let items = try context.fetch(FetchDescriptor<MediaItem>())
+        let items = try modelContext.fetch(FetchDescriptor<MediaItem>())
         return items.map { item in
             MediaItemSyncSnapshot(
                 id: item.id,
@@ -49,37 +91,35 @@ actor LibraryDataActor {
     }
 
     func fetchAllLibraryRecords() throws -> [MediaItemRecord] {
-        let context = makeContext()
         let descriptor = FetchDescriptor<MediaItem>(
             sortBy: [SortDescriptor(\MediaItem.dateAdded, order: .reverse)]
         )
-        let items = try context.fetch(descriptor)
+        let items = try modelContext.fetch(descriptor)
         return items.map(Self.record(from:))
     }
 
     func updatePlaybackProgress(id: UUID, position: Double, isPlayed: Bool) throws {
-        let context = makeContext()
-        guard let item = try fetchItem(id: id, in: context) else { return }
-        item.position = position.isFinite ? max(0, position) : 0
-        item.isPlayed = isPlayed
-        try context.save()
+        try performWrite {
+            guard let item = try fetchItem(id: id) else { return }
+            item.position = position.isFinite ? max(0, position) : 0
+            item.isPlayed = isPlayed
+        }
     }
 
     func recordLastPlayed(id: UUID, playedAt: Date) throws {
-        let context = makeContext()
-        guard let item = try fetchItem(id: id, in: context) else { return }
-        item.lastPlayedAt = playedAt
-        try context.save()
+        try performWrite {
+            guard let item = try fetchItem(id: id) else { return }
+            item.lastPlayedAt = playedAt
+        }
     }
 
     // MARK: - Queue Operations
 
     func fetchQueueRecords() throws -> [QueueItemRecord] {
-        let context = makeContext()
         let descriptor = FetchDescriptor<QueueEntry>(
             sortBy: [SortDescriptor(\QueueEntry.sortIndex, order: .forward)]
         )
-        let entries = try context.fetch(descriptor)
+        let entries = try modelContext.fetch(descriptor)
         return entries.compactMap { entry in
             guard let item = entry.item, item.importState == .ready else { return nil }
             return QueueItemRecord(
@@ -91,117 +131,116 @@ actor LibraryDataActor {
     }
 
     func playNext(itemID: UUID) throws {
-        let context = makeContext()
-        guard let target = try fetchItem(id: itemID, in: context), target.importState == .ready else { return }
+        try performWrite {
+            guard let target = try fetchItem(id: itemID), target.importState == .ready else { return }
 
-        var entries = try fetchSortedQueueEntries(in: context)
-        for existing in entries where existing.item?.id == itemID {
-            context.delete(existing)
+            var entries = try fetchSortedQueueEntries()
+            for existing in entries where existing.item?.id == itemID {
+                modelContext.delete(existing)
+            }
+            entries.removeAll { $0.item?.id == itemID }
+
+            let newEntry = QueueEntry(item: target, sortIndex: 0)
+            modelContext.insert(newEntry)
+            entries.insert(newEntry, at: 0)
+            reindex(entries)
         }
-        entries.removeAll { $0.item?.id == itemID }
-
-        let newEntry = QueueEntry(item: target, sortIndex: 0)
-        context.insert(newEntry)
-        entries.insert(newEntry, at: 0)
-        reindex(entries)
-        try context.save()
     }
 
     func playLast(itemID: UUID) throws {
-        let context = makeContext()
-        guard let target = try fetchItem(id: itemID, in: context), target.importState == .ready else { return }
+        try performWrite {
+            guard let target = try fetchItem(id: itemID), target.importState == .ready else { return }
 
-        var entries = try fetchSortedQueueEntries(in: context)
-        for existing in entries where existing.item?.id == itemID {
-            context.delete(existing)
+            var entries = try fetchSortedQueueEntries()
+            for existing in entries where existing.item?.id == itemID {
+                modelContext.delete(existing)
+            }
+            entries.removeAll { $0.item?.id == itemID }
+
+            let newEntry = QueueEntry(item: target, sortIndex: entries.count)
+            modelContext.insert(newEntry)
+            entries.append(newEntry)
+            reindex(entries)
         }
-        entries.removeAll { $0.item?.id == itemID }
-
-        let newEntry = QueueEntry(item: target, sortIndex: entries.count)
-        context.insert(newEntry)
-        entries.append(newEntry)
-        reindex(entries)
-        try context.save()
     }
 
     func removeQueueEntry(entryID: UUID) throws {
-        let context = makeContext()
-        var entries = try fetchSortedQueueEntries(in: context)
-        guard let index = entries.firstIndex(where: { $0.id == entryID }) else { return }
-        let removed = entries.remove(at: index)
-        context.delete(removed)
-        reindex(entries)
-        try context.save()
+        try performWrite {
+            var entries = try fetchSortedQueueEntries()
+            guard let index = entries.firstIndex(where: { $0.id == entryID }) else { return }
+            let removed = entries.remove(at: index)
+            modelContext.delete(removed)
+            reindex(entries)
+        }
     }
 
     func reorderQueue(entryIDs: [UUID]) throws {
-        let context = makeContext()
-        let entries = try fetchSortedQueueEntries(in: context)
-        let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
-        var ordered: [QueueEntry] = []
-        var seen = Set<UUID>()
-        for id in entryIDs {
-            if let entry = byID[id] {
-                ordered.append(entry)
-                seen.insert(id)
+        try performWrite {
+            let entries = try fetchSortedQueueEntries()
+            let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
+            var ordered: [QueueEntry] = []
+            var seen = Set<UUID>()
+            for id in entryIDs {
+                if let entry = byID[id] {
+                    ordered.append(entry)
+                    seen.insert(id)
+                }
             }
+            // Preserve any entries not present in the client list at the tail.
+            for entry in entries where !seen.contains(entry.id) {
+                ordered.append(entry)
+            }
+            reindex(ordered)
         }
-        // Preserve any entries not present in the client list at the tail.
-        for entry in entries where !seen.contains(entry.id) {
-            ordered.append(entry)
-        }
-        reindex(ordered)
-        try context.save()
     }
 
     func moveQueueEntry(from sourceIndex: Int, to destinationIndex: Int) throws {
-        let context = makeContext()
-        var entries = try fetchSortedQueueEntries(in: context)
-            .filter { $0.item?.importState == .ready }
-        guard entries.indices.contains(sourceIndex),
-              destinationIndex >= 0,
-              destinationIndex < entries.count,
-              sourceIndex != destinationIndex else {
-            return
+        try performWrite {
+            var entries = try fetchSortedQueueEntries()
+                .filter { $0.item?.importState == .ready }
+            guard entries.indices.contains(sourceIndex),
+                  destinationIndex >= 0,
+                  destinationIndex < entries.count,
+                  sourceIndex != destinationIndex else {
+                return
+            }
+            let moved = entries.remove(at: sourceIndex)
+            entries.insert(moved, at: destinationIndex)
+            reindex(entries)
         }
-        let moved = entries.remove(at: sourceIndex)
-        entries.insert(moved, at: destinationIndex)
-        reindex(entries)
-        try context.save()
     }
 
     func clearQueue() throws {
-        let context = makeContext()
-        let entries = try fetchSortedQueueEntries(in: context)
-        for entry in entries {
-            context.delete(entry)
+        try performWrite {
+            let entries = try fetchSortedQueueEntries()
+            for entry in entries {
+                modelContext.delete(entry)
+            }
         }
-        try context.save()
     }
 
     func popNextQueueItem() throws -> MediaItemRecord? {
-        let context = makeContext()
-        var entries = try fetchSortedQueueEntries(in: context)
-        while !entries.isEmpty {
-            let first = entries.removeFirst()
-            let item = first.item
-            context.delete(first)
-            if let item, item.importState == .ready {
-                let record = Self.record(from: item)
-                reindex(entries)
-                try context.save()
-                return record
+        try performWrite {
+            var entries = try fetchSortedQueueEntries()
+            while !entries.isEmpty {
+                let first = entries.removeFirst()
+                let item = first.item
+                modelContext.delete(first)
+                if let item, item.importState == .ready {
+                    let record = Self.record(from: item)
+                    reindex(entries)
+                    return record
+                }
             }
+            return nil
         }
-        try context.save()
-        return nil
     }
 
-    private func fetchSortedQueueEntries(in context: ModelContext) throws -> [QueueEntry] {
+    private func fetchSortedQueueEntries() throws -> [QueueEntry] {
         let descriptor = FetchDescriptor<QueueEntry>(
             sortBy: [SortDescriptor(\QueueEntry.sortIndex, order: .forward)]
         )
-        return try context.fetch(descriptor)
+        return try modelContext.fetch(descriptor)
     }
 
     private func reindex(_ entries: [QueueEntry]) {
@@ -228,48 +267,42 @@ actor LibraryDataActor {
         )
     }
 
-    func insertPlaceholder(
-        id: UUID,
-        relativePath: String,
-        fingerprint: String,
-        title: String,
-        format: String,
-        isVideo: Bool,
-        dateAdded: Date,
-        importState: ImportState
-    ) throws {
-        let context = makeContext()
-        let item = MediaItem(
-            id: id,
-            relativePath: relativePath,
-            fingerprint: fingerprint,
-            title: title,
-            format: format,
-            isVideo: isVideo,
-            duration: 0,
-            position: 0,
-            isPlayed: false,
-            artworkFile: nil,
-            dateAdded: dateAdded,
-            importState: importState
-        )
-        context.insert(item)
-        try context.save()
+    func insertPlaceholders(_ seeds: [PlaceholderSeed]) throws {
+        guard !seeds.isEmpty else { return }
+        try performWrite {
+            for seed in seeds {
+                let item = MediaItem(
+                    id: seed.id,
+                    relativePath: seed.relativePath,
+                    fingerprint: seed.fingerprint,
+                    title: seed.title,
+                    format: seed.format,
+                    isVideo: seed.isVideo,
+                    duration: 0,
+                    position: 0,
+                    isPlayed: false,
+                    artworkFile: nil,
+                    dateAdded: seed.dateAdded,
+                    importState: seed.importState
+                )
+                modelContext.insert(item)
+            }
+        }
     }
 
     func updateImportState(id: UUID, state: ImportState) throws {
-        let context = makeContext()
-        guard let item = try fetchItem(id: id, in: context) else { return }
-        if case .importing(let nextProgress) = state {
-            if item.importState == .ready {
-                return
+        try performWrite {
+            guard let item = try fetchItem(id: id) else { return }
+            if case .importing(let nextProgress) = state {
+                if item.importState == .ready {
+                    return
+                }
+                if case .importing(let currentProgress) = item.importState, nextProgress < currentProgress {
+                    return
+                }
             }
-            if case .importing(let currentProgress) = item.importState, nextProgress < currentProgress {
-                return
-            }
+            item.importState = state
         }
-        item.importState = state
-        try context.save()
     }
 
     func finalizeImport(
@@ -281,16 +314,16 @@ actor LibraryDataActor {
         duration: Double,
         artworkFile: String?
     ) throws {
-        let context = makeContext()
-        guard let item = try fetchItem(id: id, in: context) else { return }
-        item.relativePath = relativePath
-        item.fingerprint = fingerprint
-        item.title = title
-        item.isVideo = isVideo
-        item.duration = duration.isFinite ? max(0, duration) : 0
-        item.artworkFile = artworkFile
-        item.importState = .ready
-        try context.save()
+        try performWrite {
+            guard let item = try fetchItem(id: id) else { return }
+            item.relativePath = relativePath
+            item.fingerprint = fingerprint
+            item.title = title
+            item.isVideo = isVideo
+            item.duration = duration.isFinite ? max(0, duration) : 0
+            item.artworkFile = artworkFile
+            item.importState = .ready
+        }
     }
 
     func insertReadyItem(
@@ -304,54 +337,66 @@ actor LibraryDataActor {
         artworkFile: String?,
         dateAdded: Date
     ) throws {
-        let context = makeContext()
-        let item = MediaItem(
-            id: id,
-            relativePath: relativePath,
-            fingerprint: fingerprint,
-            title: title,
-            format: format,
-            isVideo: isVideo,
-            duration: duration,
-            position: 0,
-            isPlayed: false,
-            artworkFile: artworkFile,
-            dateAdded: dateAdded,
-            importState: .ready
-        )
-        context.insert(item)
-        try context.save()
+        try performWrite {
+            let item = MediaItem(
+                id: id,
+                relativePath: relativePath,
+                fingerprint: fingerprint,
+                title: title,
+                format: format,
+                isVideo: isVideo,
+                duration: duration,
+                position: 0,
+                isPlayed: false,
+                artworkFile: artworkFile,
+                dateAdded: dateAdded,
+                importState: .ready
+            )
+            modelContext.insert(item)
+        }
     }
 
     func updateRelativePath(id: UUID, newRelativePath: String) throws {
-        let context = makeContext()
-        guard let item = try fetchItem(id: id, in: context) else { return }
-        item.relativePath = newRelativePath
-        try context.save()
+        try performWrite {
+            guard let item = try fetchItem(id: id) else { return }
+            item.relativePath = newRelativePath
+        }
     }
 
     func deleteItem(id: UUID) throws {
-        let context = makeContext()
-        guard let item = try fetchItem(id: id, in: context) else { return }
-        context.delete(item)
-        try context.save()
+        try deleteItems(ids: [id])
     }
 
     func deleteItems(ids: [UUID]) throws {
         guard !ids.isEmpty else { return }
-        let context = makeContext()
-        for id in ids {
-            if let item = try fetchItem(id: id, in: context) {
-                context.delete(item)
+        try performWrite {
+            var toDelete: [MediaItem] = []
+            let chunkSize = 200
+            var start = 0
+            while start < ids.count {
+                let end = min(start + chunkSize, ids.count)
+                let chunk = Array(ids[start..<end])
+                let predicate = #Predicate<MediaItem> { chunk.contains($0.id) }
+                let items = try modelContext.fetch(FetchDescriptor<MediaItem>(predicate: predicate))
+                toDelete.append(contentsOf: items)
+                start = end
+            }
+            for item in toDelete {
+                modelContext.delete(item)
             }
         }
-        try context.save()
     }
 
-    private func fetchItem(id: UUID, in context: ModelContext) throws -> MediaItem? {
+    private func fetchItem(id: UUID) throws -> MediaItem? {
         let predicate = #Predicate<MediaItem> { $0.id == id }
         var descriptor = FetchDescriptor<MediaItem>(predicate: predicate)
         descriptor.fetchLimit = 1
-        return try context.fetch(descriptor).first
+        return try modelContext.fetch(descriptor).first
     }
+
+    #if DEBUG
+    func isExecutingOnMainThreadForTesting() -> Bool {
+        Thread.isMainThread
+    }
+    #endif
 }

@@ -145,6 +145,7 @@ final class LibraryStore {
     private var reloadGeneration: UInt64 = 0
     private var activeReloadCount = 0
     private var patchesDuringReload: [UUID: PlaybackPatch] = [:]
+    private var deletingIDs = Set<UUID>()
 
     init(
         dataActor: LibraryDataActor,
@@ -274,7 +275,29 @@ final class LibraryStore {
     }
 
     func deleteItem(id: UUID) async {
-        guard let item = item(withID: id), item.importState == .ready else { return }
+        guard !deletingIDs.contains(id),
+              let item = item(withID: id),
+              item.importState == .ready else { return }
+        deletingIDs.insert(id)
+        defer { deletingIDs.remove(id) }
+
+        if let artworkFile = item.artworkFile {
+            artworkLoader.evict(filename: artworkFile)
+        }
+
+        // Remove disk files off the main actor before deleting the DB row so a concurrent
+        // LibrarySync can never observe the file on disk without a row and resurrect it.
+        let relativePath = item.relativePath
+        let artworkFile = item.artworkFile
+        let store = fileStore
+        await Task.detached(priority: .userInitiated) {
+            if !relativePath.isEmpty {
+                try? store.deleteFile(atRelativePath: relativePath)
+            }
+            if let artworkFile {
+                try? store.deleteArtwork(filename: artworkFile)
+            }
+        }.value
 
         do {
             try await dataActor.deleteItem(id: id)
@@ -284,14 +307,6 @@ final class LibraryStore {
 
         reloadGeneration &+= 1
         onItemDeleted?(id)
-
-        if !item.relativePath.isEmpty {
-            try? fileStore.deleteFile(atRelativePath: item.relativePath)
-        }
-        if let artworkFile = item.artworkFile {
-            artworkLoader.evict(filename: artworkFile)
-            try? fileStore.deleteArtwork(filename: artworkFile)
-        }
 
         highlightedIDs.remove(id)
         highlightTasks.removeValue(forKey: id)?.cancel()
