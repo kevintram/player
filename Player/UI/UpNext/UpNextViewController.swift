@@ -41,7 +41,7 @@ final class UpNextViewController: UIViewController {
     }
 
     private func setupBackdrop() {
-        backdropScrimView.backgroundColor = UIColor(red: 0.075, green: 0.075, blue: 0.086, alpha: 0.80)
+        backdropScrimView.backgroundColor = UIColor(red: 0.03, green: 0.03, blue: 0.035, alpha: 0.82)
         backdropScrimView.isUserInteractionEnabled = false
         backdropScrimView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(backdropScrimView)
@@ -60,11 +60,11 @@ final class UpNextViewController: UIViewController {
         let alpha: CGFloat
         if windowHeight > 0 {
             let progress = min(max((view.bounds.height - windowHeight * 0.56) / (windowHeight * 0.28), 0), 1)
-            alpha = 0.78 + progress * 0.08
+            alpha = 0.82 + progress * 0.12
         } else {
-            alpha = 0.80
+            alpha = 0.82
         }
-        backdropScrimView.backgroundColor = UIColor(red: 0.075, green: 0.075, blue: 0.086, alpha: alpha)
+        backdropScrimView.backgroundColor = UIColor(red: 0.03, green: 0.03, blue: 0.035, alpha: alpha)
     }
 
     override func updateProperties() {
