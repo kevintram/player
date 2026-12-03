@@ -92,11 +92,6 @@ final class MediaItemCell: UICollectionViewListCell {
         textStack.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(textStack)
 
-        let sepLeading = separatorLayoutGuide.leadingAnchor.constraint(equalTo: artworkView.leadingAnchor)
-        sepLeading.priority = UILayoutPriority(999)
-        let sepTrailing = separatorLayoutGuide.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20)
-        sepTrailing.priority = UILayoutPriority(999)
-
         NSLayoutConstraint.activate([
             highlightBackdrop.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
             highlightBackdrop.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
@@ -122,10 +117,7 @@ final class MediaItemCell: UICollectionViewListCell {
             progressFill.leadingAnchor.constraint(equalTo: progressTrack.leadingAnchor),
             progressFill.topAnchor.constraint(equalTo: progressTrack.topAnchor),
             progressFill.bottomAnchor.constraint(equalTo: progressTrack.bottomAnchor),
-            widthConstraint,
-
-            sepLeading,
-            sepTrailing
+            widthConstraint
         ])
     }
 

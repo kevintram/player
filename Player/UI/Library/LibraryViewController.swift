@@ -99,7 +99,7 @@ final class LibraryViewController: UIViewController {
         var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
         listConfig.backgroundColor = ThemeColors.background
         listConfig.headerMode = .supplementary
-        listConfig.showsSeparators = true
+        listConfig.showsSeparators = false
         listConfig.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
             guard let self,
                   let itemID = self.dataSource.itemIdentifier(for: indexPath),

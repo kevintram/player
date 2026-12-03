@@ -89,7 +89,7 @@ final class UpNextViewController: UIViewController {
     private func setupCollectionView() {
         var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
         listConfig.backgroundColor = .clear
-        listConfig.showsSeparators = true
+        listConfig.showsSeparators = false
         listConfig.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
             guard let self,
                   let entryID = self.dataSource.itemIdentifier(for: indexPath) else {
