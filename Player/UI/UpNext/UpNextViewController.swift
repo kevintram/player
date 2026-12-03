@@ -41,10 +41,13 @@ final class UpNextViewController: UIViewController {
     }
 
     private static let scrimBaseColor = UIColor(red: 0.03, green: 0.03, blue: 0.035, alpha: 1)
-    private static let mediumScrimAlpha: CGFloat = 0.82
+    private static var mediumScrimAlpha: CGFloat {
+        // On iOS 26.1+, both detents share .systemUltraThinMaterialDark so dragging between
+        // .medium and .large never swaps visual effect classes (eliminating mid-drag flashes).
+        if #available(iOS 26.1, *) { return 0.54 }
+        return 0.82
+    }
     private static var expandedScrimAlpha: CGFloat {
-        // On iOS 26.1+, .large uses .systemUltraThinMaterialDark (which already darkens the backdrop),
-        // so 0.66 lands one step darker/more opaque than .medium over bright native Liquid Glass.
         if #available(iOS 26.1, *) { return 0.66 }
         return 0.88
     }
