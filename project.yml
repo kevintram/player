@@ -1,0 +1,77 @@
+name: Player
+options:
+  bundleIdPrefix: com.kevintram
+  deploymentTarget:
+    iOS: "26.0"
+  xcodeVersion: "26.0"
+  createIntermediateGroups: true
+  defaultConfig: Debug
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    TARGETED_DEVICE_FAMILY: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  Player:
+    type: application
+    platform: iOS
+    sources:
+      - path: Player
+        excludes:
+          - "Info.plist"
+          - "Player.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kevintram.player
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_FILE: Player/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Player/Player.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_EMIT_LOC_STRINGS: YES
+    dependencies:
+      - target: PlayerShare
+        embed: true
+    scheme:
+      testTargets:
+        - PlayerTests
+
+  PlayerShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PlayerShare
+        excludes:
+          - "Info.plist"
+          - "PlayerShare.entitlements"
+      - path: Player/Support/AppGroup.swift
+      - path: Player/Support/SupportedMediaFormat.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kevintram.player.share
+        TARGETED_DEVICE_FAMILY: "1"
+        INFOPLIST_FILE: PlayerShare/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PlayerShare/PlayerShare.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+
+  PlayerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: PlayerTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kevintram.player.tests
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Player.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Player"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: Player
