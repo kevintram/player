@@ -218,4 +218,24 @@ struct LibraryStoreAndFormattingTests {
         try await dataActor.deleteItems(ids: seeds.map(\.id))
         #expect(try await dataActor.fetchAllLibraryRecords().isEmpty)
     }
+
+    @Test
+    func scrubberPreservesExactZeroAndOneBoundaries() {
+        let scrubber = ScrubberControl()
+        scrubber.frame = CGRect(x: 0, y: 0, width: 300, height: 36)
+        scrubber.layoutIfNeeded()
+
+        scrubber.setProgress(0.00005)
+        #expect(scrubber.progress == 0.00005)
+        scrubber.setProgress(0.0)
+        #expect(scrubber.progress == 0.0)
+
+        scrubber.setProgress(0.99995)
+        #expect(scrubber.progress == 0.99995)
+        scrubber.setProgress(1.0)
+        #expect(scrubber.progress == 1.0)
+
+        scrubber.setProgress(.nan)
+        #expect(scrubber.progress == 0.0)
+    }
 }

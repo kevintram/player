@@ -19,11 +19,19 @@ enum DurationFormatter {
         "\(formatLength(seconds)) left"
     }
 
+    static func clampedSeconds(_ seconds: Double) -> Int {
+        (seconds.isFinite && seconds > 0) ? Int(seconds.rounded(.down)) : 0
+    }
+
     static func formatClock(_ seconds: Double) -> String {
-        let clamped = (seconds.isFinite && seconds > 0) ? Int(seconds.rounded(.down)) : 0
-        let hours = clamped / 3600
-        let minutes = (clamped % 3600) / 60
-        let secs = clamped % 60
+        formatClock(clampedSeconds: clampedSeconds(seconds))
+    }
+
+    static func formatClock(clampedSeconds clamped: Int) -> String {
+        let safe = max(0, clamped)
+        let hours = safe / 3600
+        let minutes = (safe % 3600) / 60
+        let secs = safe % 60
         if hours > 0 {
             return String(format: "%d:%02d:%02d", hours, minutes, secs)
         }
@@ -31,7 +39,11 @@ enum DurationFormatter {
     }
 
     static func formatNegativeRemaining(_ seconds: Double) -> String {
-        "\u{2212}\(formatClock(seconds))"
+        formatNegativeRemaining(clampedSeconds: clampedSeconds(seconds))
+    }
+
+    static func formatNegativeRemaining(clampedSeconds clamped: Int) -> String {
+        "\u{2212}\(formatClock(clampedSeconds: clamped))"
     }
 
     static func formatSpeed(_ speed: Double) -> String {

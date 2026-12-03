@@ -257,6 +257,25 @@ final class PerformanceBenchmarkTests: XCTestCase {
             }
         }
         print(String(format: "[BENCH] AmbientBackdropRender600px (warm): %.2f ms/render (%d renders)", backdropElapsed.milliseconds / Double(backdropIterations), backdropIterations))
+
+        // Measure 480 consecutive 120Hz scrubbing ticks (4 seconds of continuous scrubbing at 1.5x speed).
+        env.playbackController.setSpeed(1.5)
+        let scrubVC = PlayerViewController(environment: env)
+        scrubVC.loadViewIfNeeded()
+        scrubVC.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        scrubVC.updateProperties()
+        scrubVC.view.layoutIfNeeded()
+
+        let scrubTicks = 480
+        let scrubElapsed = perfClock.measure {
+            for tick in 0..<scrubTicks {
+                env.playbackController.previewScrub(to: Double(tick + 1) * 2.5)
+                scrubVC.updateProperties()
+                scrubVC.view.layoutIfNeeded()
+            }
+        }
+        XCTAssertEqual(env.playbackController.position, Double(scrubTicks) * 2.5, accuracy: 0.01)
+        print(String(format: "[BENCH] PlayerScrub480Ticks: %.2f ms total (%.3f ms/tick)", scrubElapsed.milliseconds, scrubElapsed.milliseconds / Double(scrubTicks)))
     }
 
     func testBenchmark_PlaybackProgressPersistenceStorm1000Items() async throws {

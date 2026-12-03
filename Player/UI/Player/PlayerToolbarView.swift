@@ -15,6 +15,7 @@ final class PlayerToolbarView: UIView {
     }
 
     private var currentSpeedText: String = "1×"
+    private var lastRenderedSpeed: Double?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -94,6 +95,8 @@ final class PlayerToolbarView: UIView {
     }
 
     func setSpeed(_ speed: Double) {
+        guard lastRenderedSpeed != speed else { return }
+        lastRenderedSpeed = speed
         let formatted = DurationFormatter.formatSpeed(speed)
         guard formatted != currentSpeedText else { return }
         currentSpeedText = formatted

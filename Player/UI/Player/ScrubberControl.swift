@@ -3,7 +3,6 @@ import UIKit
 final class ScrubberControl: UIControl {
     private let trackView = UIView()
     private let fillView = UIView()
-    private var fillWidthConstraint: NSLayoutConstraint?
     private var trackHeightConstraint: NSLayoutConstraint?
 
     private(set) var progress: Double = 0
@@ -39,13 +38,10 @@ final class ScrubberControl: UIControl {
         fillView.backgroundColor = ThemeColors.primaryInk
         fillView.layer.cornerRadius = 4
         fillView.isUserInteractionEnabled = false
-        fillView.translatesAutoresizingMaskIntoConstraints = false
         trackView.addSubview(fillView)
 
         let trackHeight = trackView.heightAnchor.constraint(equalToConstant: 8)
-        let fillWidth = fillView.widthAnchor.constraint(equalToConstant: 0)
         self.trackHeightConstraint = trackHeight
-        self.fillWidthConstraint = fillWidth
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 36),
@@ -53,12 +49,7 @@ final class ScrubberControl: UIControl {
             trackView.leadingAnchor.constraint(equalTo: leadingAnchor),
             trackView.trailingAnchor.constraint(equalTo: trailingAnchor),
             trackView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            trackHeight,
-
-            fillView.leadingAnchor.constraint(equalTo: trackView.leadingAnchor),
-            fillView.topAnchor.constraint(equalTo: trackView.topAnchor),
-            fillView.bottomAnchor.constraint(equalTo: trackView.bottomAnchor),
-            fillWidth
+            trackHeight
         ])
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
@@ -76,14 +67,21 @@ final class ScrubberControl: UIControl {
     func setProgress(_ value: Double) {
         guard !isScrubbing else { return }
         let clamped = value.isFinite ? min(max(value, 0), 1) : 0
+        guard clamped != progress else { return }
         progress = clamped
         updateFillWidth()
     }
 
     private func updateFillWidth() {
-        let width = trackView.bounds.width
-        guard width > 0 else { return }
-        fillWidthConstraint?.constant = width * CGFloat(progress)
+        let bounds = trackView.bounds
+        guard bounds.width > 0 else { return }
+        let fillWidth = bounds.width * CGFloat(progress)
+        let isRTL = effectiveUserInterfaceLayoutDirection == .rightToLeft
+        let xOrigin = isRTL ? bounds.width - fillWidth : 0
+        let targetFrame = CGRect(x: xOrigin, y: 0, width: fillWidth, height: bounds.height)
+        if fillView.frame != targetFrame {
+            fillView.frame = targetFrame
+        }
     }
 
     private func setScrubVisualActive(_ active: Bool) {
@@ -98,7 +96,8 @@ final class ScrubberControl: UIControl {
     private func fraction(for x: CGFloat) -> Double {
         let width = trackView.bounds.width
         guard width > 0 else { return 0 }
-        return Double(min(max(x / width, 0), 1))
+        let raw = Double(min(max(x / width, 0), 1))
+        return effectiveUserInterfaceLayoutDirection == .rightToLeft ? (1 - raw) : raw
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -108,10 +107,10 @@ final class ScrubberControl: UIControl {
         switch gesture.state {
         case .began:
             isScrubbing = true
-            setScrubVisualActive(true)
             onBeginScrub?()
             progress = frac
             updateFillWidth()
+            setScrubVisualActive(true)
             onPreviewScrub?(frac * duration)
 
         case .changed:

@@ -7,6 +7,22 @@ final class PlayerViewController: UIViewController {
     // Use software rendering on a tiny downsampled image so background track auto-advance
     // never submits a forbidden Metal GPU command while the screen is locked.
     private nonisolated static let ambientCIContext = CIContext(options: [.useSoftwareRenderer: true])
+    private static let playButtonIcon = UIImage(
+        systemName: "play.fill",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 40, weight: .bold)
+    )
+    private static let pauseButtonIcon = UIImage(
+        systemName: "pause.fill",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 40, weight: .bold)
+    )
+    private static let pipEnterIcon = UIImage(
+        systemName: "pip.enter",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+    )
+    private static let pipExitIcon = UIImage(
+        systemName: "pip.exit",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+    )
 
     private let environment: AppEnvironment
 
@@ -50,7 +66,16 @@ final class PlayerViewController: UIViewController {
     private var currentGlowArtworkFile: String?
     private var glowLoadTask: Task<Void, Never>?
     private var lastMenuState: (UUID, Bool)?
+    private var lastRenderedItemID: UUID?
+    private var lastRenderedTitle: String?
+    private var lastRenderedFormat: String?
+    private var lastRenderedArtworkFile: String?
     private var lastRenderedIsVideo: Bool?
+    private var lastRenderedIsPlaying: Bool?
+    private var lastDisplayedElapsedSecond: Int?
+    private var lastDisplayedRemainingSecond: Int?
+    private var lastRenderedRate: Double?
+    private var lastPiPIsActive: Bool?
     private var isAppInBackground = false
     private var transportStack: UIStackView!
 
@@ -145,8 +170,10 @@ final class PlayerViewController: UIViewController {
            environment.playbackController.currentItem?.isVideo == true {
             videoView.attach(player: environment.playbackController.player)
         }
-        if let artworkFile = environment.playbackController.currentItem?.artworkFile,
-           currentGlowArtworkFile != artworkFile || backdropImageView.image == nil {
+        let artworkFile = environment.playbackController.currentItem?.artworkFile
+        if currentGlowArtworkFile != artworkFile {
+            updateAmbientBackdrop(for: artworkFile)
+        } else if let artworkFile, backdropImageView.image == nil {
             currentGlowArtworkFile = nil
             updateAmbientBackdrop(for: artworkFile)
         }
@@ -284,8 +311,7 @@ final class PlayerViewController: UIViewController {
         pipButtonGlass.translatesAutoresizingMaskIntoConstraints = false
         videoView.addSubview(pipButtonGlass)
 
-        let pipConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        pipButton.setImage(UIImage(systemName: "pip.enter", withConfiguration: pipConfig), for: .normal)
+        pipButton.setImage(Self.pipEnterIcon, for: .normal)
         pipButton.tintColor = .white
         pipButton.accessibilityLabel = "Picture in Picture"
         pipButton.addAction(UIAction { [weak self] _ in
@@ -377,10 +403,11 @@ final class PlayerViewController: UIViewController {
         let canToggle = isActive || pipController.isPictureInPicturePossible
         pipButton.isEnabled = canToggle
         pipButtonGlass.alpha = canToggle ? 1.0 : 0.45
-        let pipConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        let symbol = isActive ? "pip.exit" : "pip.enter"
-        pipButton.setImage(UIImage(systemName: symbol, withConfiguration: pipConfig), for: .normal)
-        pipButton.accessibilityLabel = isActive ? "Exit Picture in Picture" : "Picture in Picture"
+        if lastPiPIsActive != isActive {
+            lastPiPIsActive = isActive
+            pipButton.setImage(isActive ? Self.pipExitIcon : Self.pipEnterIcon, for: .normal)
+            pipButton.accessibilityLabel = isActive ? "Exit Picture in Picture" : "Picture in Picture"
+        }
     }
 
     private func togglePictureInPicture() {
@@ -533,25 +560,51 @@ final class PlayerViewController: UIViewController {
         duration: Double,
         rate: Double
     ) {
-        updateMediaPresentation(isVideo: item.isVideo, artworkFile: item.artworkFile)
-        updateAmbientBackdrop(for: item.artworkFile)
+        let trackOrMediaChanged = lastRenderedItemID != item.id
+            || lastRenderedIsVideo != item.isVideo
+            || lastRenderedArtworkFile != item.artworkFile
+        if trackOrMediaChanged {
+            lastRenderedItemID = item.id
+            lastRenderedArtworkFile = item.artworkFile
+            updateMediaPresentation(isVideo: item.isVideo, artworkFile: item.artworkFile)
+            updateAmbientBackdrop(for: item.artworkFile)
+        }
 
-        titleLabel.text = item.title
-        formatLabel.text = item.format
+        if lastRenderedTitle != item.title {
+            lastRenderedTitle = item.title
+            titleLabel.text = item.title
+        }
+        if lastRenderedFormat != item.format {
+            lastRenderedFormat = item.format
+            formatLabel.text = item.format
+        }
 
         scrubber.duration = duration
         let progress = duration > 0 ? position / duration : 0
         scrubber.setProgress(progress)
 
-        elapsedLabel.text = DurationFormatter.formatClock(position)
-        remainingLabel.text = DurationFormatter.formatNegativeRemaining(max(0, duration - position))
+        let elapsedSecond = DurationFormatter.clampedSeconds(position)
+        if lastDisplayedElapsedSecond != elapsedSecond {
+            lastDisplayedElapsedSecond = elapsedSecond
+            elapsedLabel.text = DurationFormatter.formatClock(clampedSeconds: elapsedSecond)
+        }
 
-        let playConfig = UIImage.SymbolConfiguration(pointSize: 40, weight: .bold)
-        let symbol = isPlaying ? "pause.fill" : "play.fill"
-        playPauseButton.setImage(UIImage(systemName: symbol, withConfiguration: playConfig), for: .normal)
-        playPauseButton.accessibilityLabel = isPlaying ? "Pause" : "Play"
+        let remainingSecond = DurationFormatter.clampedSeconds(max(0, duration - position))
+        if lastDisplayedRemainingSecond != remainingSecond {
+            lastDisplayedRemainingSecond = remainingSecond
+            remainingLabel.text = DurationFormatter.formatNegativeRemaining(clampedSeconds: remainingSecond)
+        }
 
-        toolbarView.setSpeed(rate)
+        if lastRenderedIsPlaying != isPlaying {
+            lastRenderedIsPlaying = isPlaying
+            playPauseButton.setImage(isPlaying ? Self.pauseButtonIcon : Self.playButtonIcon, for: .normal)
+            playPauseButton.accessibilityLabel = isPlaying ? "Pause" : "Play"
+        }
+
+        if lastRenderedRate != rate {
+            lastRenderedRate = rate
+            toolbarView.setSpeed(rate)
+        }
         updateMoreMenu(for: item)
     }
 

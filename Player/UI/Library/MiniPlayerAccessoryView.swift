@@ -1,6 +1,15 @@
 import UIKit
 
 final class MiniPlayerAccessoryView: UIView, UIGestureRecognizerDelegate {
+    private static let playIcon = UIImage(
+        systemName: "play.fill",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .bold)
+    )
+    private static let pauseIcon = UIImage(
+        systemName: "pause.fill",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .bold)
+    )
+
     private let glassView: UIVisualEffectView = {
         let effect = UIGlassEffect(style: .regular)
         effect.isInteractive = true
@@ -11,6 +20,11 @@ final class MiniPlayerAccessoryView: UIView, UIGestureRecognizerDelegate {
     private let artworkView = ArtworkTileView(cornerRadius: 8)
     private let titleLabel = UILabel()
     private let playPauseButton = UIButton(type: .system)
+    private var hasConfiguredArtwork = false
+    private var lastTitle: String?
+    private var lastArtworkFile: String?
+    private var lastIsVideo: Bool?
+    private var lastIsPlaying: Bool?
 
     var onTapOpenPlayer: (() -> Void)?
     var onTogglePlayPause: (() -> Void)?
@@ -92,19 +106,27 @@ final class MiniPlayerAccessoryView: UIView, UIGestureRecognizerDelegate {
     }
 
     func configure(item: MediaItemRecord, isPlaying: Bool, loader: ArtworkLoader) {
-        artworkView.configure(
-            artworkFile: item.artworkFile,
-            isVideo: item.isVideo,
-            showsVideoBadge: false,
-            loader: loader
-        )
-        titleLabel.text = item.title
-        titleLabel.accessibilityLabel = "Now Playing: \(item.title). Open Player."
-
-        let symbolName = isPlaying ? "pause.fill" : "play.fill"
-        let config = UIImage.SymbolConfiguration(pointSize: 18, weight: .bold)
-        playPauseButton.setImage(UIImage(systemName: symbolName, withConfiguration: config), for: .normal)
-        playPauseButton.accessibilityLabel = isPlaying ? "Pause" : "Play"
+        if !hasConfiguredArtwork || lastArtworkFile != item.artworkFile || lastIsVideo != item.isVideo {
+            hasConfiguredArtwork = true
+            lastArtworkFile = item.artworkFile
+            lastIsVideo = item.isVideo
+            artworkView.configure(
+                artworkFile: item.artworkFile,
+                isVideo: item.isVideo,
+                showsVideoBadge: false,
+                loader: loader
+            )
+        }
+        if lastTitle != item.title {
+            lastTitle = item.title
+            titleLabel.text = item.title
+            titleLabel.accessibilityLabel = "Now Playing: \(item.title). Open Player."
+        }
+        if lastIsPlaying != isPlaying {
+            lastIsPlaying = isPlaying
+            playPauseButton.setImage(isPlaying ? Self.pauseIcon : Self.playIcon, for: .normal)
+            playPauseButton.accessibilityLabel = isPlaying ? "Pause" : "Play"
+        }
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
