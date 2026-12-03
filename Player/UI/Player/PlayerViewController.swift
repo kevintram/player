@@ -782,7 +782,12 @@ final class PlayerViewController: UIViewController {
         }
         upNextVC.modalPresentationStyle = .pageSheet
         if let sheet = upNextVC.sheetPresentationController {
-            sheet.detents = [.medium(), .large()]
+            let mediumDetent = UISheetPresentationController.Detent.medium()
+            let largeDetent = UISheetPresentationController.Detent.large()
+            if #available(iOS 26.1, *) {
+                largeDetent.backgroundEffect = UIBlurEffect(style: .dark)
+            }
+            sheet.detents = [mediumDetent, largeDetent]
             sheet.prefersGrabberVisible = true
             sheet.prefersScrollingExpandsWhenScrolledToEdge = true
         }

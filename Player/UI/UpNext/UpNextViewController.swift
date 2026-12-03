@@ -60,7 +60,9 @@ final class UpNextViewController: UIViewController {
         let alpha: CGFloat
         if windowHeight > 0 {
             let progress = min(max((view.bounds.height - windowHeight * 0.56) / (windowHeight * 0.28), 0), 1)
-            alpha = 0.82 + progress * 0.12
+            // Keep open (.medium) at 0.82 over native Liquid Glass; ease to 0.58 over the darker
+            // frosted blur at .large so expanded stays rich dark translucent rather than solid.
+            alpha = 0.82 - progress * 0.24
         } else {
             alpha = 0.82
         }
