@@ -40,8 +40,18 @@ final class UpNextViewController: UIViewController {
         }
     }
 
+    private static let scrimBaseColor = UIColor(red: 0.03, green: 0.03, blue: 0.035, alpha: 1)
+    private static let mediumScrimAlpha: CGFloat = 0.82
+    private static var expandedScrimAlpha: CGFloat {
+        // On iOS 26.1+, .large uses .systemUltraThinMaterialDark (which already darkens the backdrop),
+        // so 0.66 lands one step darker/more opaque than .medium over bright native Liquid Glass.
+        if #available(iOS 26.1, *) { return 0.66 }
+        return 0.88
+    }
+
     private func setupBackdrop() {
-        backdropScrimView.backgroundColor = UIColor(red: 0.03, green: 0.03, blue: 0.035, alpha: 0.82)
+        backdropScrimView.backgroundColor = Self.scrimBaseColor
+        backdropScrimView.alpha = Self.mediumScrimAlpha
         backdropScrimView.isUserInteractionEnabled = false
         backdropScrimView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(backdropScrimView)
@@ -57,15 +67,16 @@ final class UpNextViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let windowHeight = view.window?.bounds.height ?? 0
-        let alpha: CGFloat
+        let targetAlpha: CGFloat
         if windowHeight > 0 {
             let progress = min(max((view.bounds.height - windowHeight * 0.56) / (windowHeight * 0.28), 0), 1)
-            // Keep open (.medium) at 0.82 and gently deepen to 0.88 when expanded (.large).
-            alpha = 0.82 + progress * 0.06
+            targetAlpha = Self.mediumScrimAlpha + progress * (Self.expandedScrimAlpha - Self.mediumScrimAlpha)
         } else {
-            alpha = 0.82
+            targetAlpha = Self.mediumScrimAlpha
         }
-        backdropScrimView.backgroundColor = UIColor(red: 0.03, green: 0.03, blue: 0.035, alpha: alpha)
+        if abs(backdropScrimView.alpha - targetAlpha) > 0.001 {
+            backdropScrimView.alpha = targetAlpha
+        }
     }
 
     override func updateProperties() {
@@ -205,7 +216,8 @@ final class UpNextViewController: UIViewController {
         emptyLabel.isHidden = !entries.isEmpty
 
         let ids = entries.map(\.entryID)
-        let currentIDs = dataSource.snapshot().itemIdentifiers
+        let currentSnapshot = dataSource.snapshot()
+        let currentIDs = currentSnapshot.itemIdentifiers
         var changedIDs: [UUID] = []
         var newMap: [UUID: QueueItemRecord] = [:]
 
@@ -220,7 +232,9 @@ final class UpNextViewController: UIViewController {
             var snapshot = NSDiffableDataSourceSnapshot<Section, UUID>()
             snapshot.appendSections([.queue])
             snapshot.appendItems(ids, toSection: .queue)
-            let validChanged = changedIDs.filter { snapshot.indexOfItem($0) != nil }
+            let validChanged = changedIDs.filter {
+                currentSnapshot.indexOfItem($0) != nil && snapshot.indexOfItem($0) != nil
+            }
             if !validChanged.isEmpty {
                 snapshot.reconfigureItems(validChanged)
             }
