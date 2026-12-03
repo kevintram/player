@@ -53,7 +53,6 @@ final class NowPlayingService: NowPlayingManaging {
             cachedArtworkFile = nil
             cachedMediaArtwork = nil
             center.nowPlayingInfo = nil
-            center.playbackState = .stopped
             return
         }
 
@@ -87,7 +86,6 @@ final class NowPlayingService: NowPlayingManaging {
         }
 
         center.nowPlayingInfo = info
-        center.playbackState = isPlaying ? .playing : .paused
     }
 
     private func loadArtworkAsync(filename: String, itemID: UUID) {

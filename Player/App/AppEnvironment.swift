@@ -82,8 +82,12 @@ final class AppEnvironment {
         playbackController.onItemLoaded = { [weak resolvedAudioSession] isVideo in
             resolvedAudioSession?.configureForMedia(isVideo: isVideo)
         }
-        playbackController.onBeforePlay = { [weak resolvedAudioSession] isVideo in
-            resolvedAudioSession?.activateForPlayback(isVideo: isVideo)
+        playbackController.onBeforePlay = { [weak resolvedAudioSession] isVideo, completion in
+            guard let resolvedAudioSession else {
+                completion(true)
+                return
+            }
+            resolvedAudioSession.activateForPlayback(isVideo: isVideo, completion: completion)
         }
         playbackController.onPlaybackStateChanged = { [weak playbackController, weak resolvedNowPlaying] in
             guard let playbackController else { return }

@@ -15,7 +15,7 @@ final class PlaybackController {
     private(set) var rate: Double
 
     var onItemLoaded: (@MainActor (Bool) -> Void)?
-    var onBeforePlay: (@MainActor (Bool) -> Void)?
+    var onBeforePlay: (@MainActor (Bool, @escaping @MainActor (Bool) -> Void) -> Void)?
     var onPlaybackStateChanged: (@MainActor () -> Void)?
 
     /// Tracks playback intent even if AVPlayer's `timeControlStatus` flips to `.paused`
@@ -39,6 +39,7 @@ final class PlaybackController {
     private var lastSavedAt: Date?
     private var activeLoadToken: UInt64 = 0
     private var activeSeekToken: UInt64 = 0
+    private var activePlayToken: UInt64 = 0
     private var pendingPersistTask: Task<Void, Never>?
 
     init(
@@ -90,6 +91,7 @@ final class PlaybackController {
 
         activeLoadToken &+= 1
         activeSeekToken &+= 1
+        activePlayToken &+= 1
         let loadToken = activeLoadToken
         let seekToken = activeSeekToken
 
@@ -154,18 +156,43 @@ final class PlaybackController {
     func play() {
         guard let item = currentItem else { return }
         wantsAutoplay = true
-        onBeforePlay?(item.isVideo)
-        // If current item was marked played / parked at EOF, seek to zero before starting.
-        if item.isPlayed && position <= 0 {
-            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+        activePlayToken &+= 1
+        let loadToken = activeLoadToken
+        let playToken = activePlayToken
+
+        let startPlayback: @MainActor (Bool) -> Void = { [weak self] activated in
+            guard let self,
+                  self.activeLoadToken == loadToken,
+                  self.activePlayToken == playToken,
+                  self.wantsAutoplay,
+                  let currentItem = self.currentItem,
+                  currentItem.id == item.id else {
+                return
+            }
+            guard activated else {
+                self.wantsAutoplay = false
+                self.isPlaying = false
+                self.onPlaybackStateChanged?()
+                return
+            }
+            // If current item was marked played / parked at EOF, seek to zero before starting.
+            if currentItem.isPlayed && self.position <= 0 {
+                self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+            let playedAt = self.clock.now()
+            self.currentItem = currentItem.with(lastPlayedAt: playedAt)
+            self.recordLastPlayed(id: currentItem.id, playedAt: playedAt)
+            self.player.defaultRate = Float(self.rate)
+            self.player.playImmediately(atRate: Float(self.rate))
+            self.isPlaying = true
+            self.onPlaybackStateChanged?()
         }
-        let playedAt = clock.now()
-        currentItem = item.with(lastPlayedAt: playedAt)
-        recordLastPlayed(id: item.id, playedAt: playedAt)
-        player.defaultRate = Float(rate)
-        player.playImmediately(atRate: Float(rate))
-        isPlaying = true
-        onPlaybackStateChanged?()
+
+        if let onBeforePlay {
+            onBeforePlay(item.isVideo, startPlayback)
+        } else {
+            startPlayback(true)
+        }
     }
 
     func flushPendingPersistence() async {
@@ -205,6 +232,7 @@ final class PlaybackController {
     }
 
     func pause() {
+        activePlayToken &+= 1
         wantsAutoplay = false
         syncPositionFromPlayer()
         player.pause()
@@ -214,7 +242,7 @@ final class PlaybackController {
     }
 
     func togglePlayPause() {
-        if isPlaying {
+        if wantsPlayback {
             pause()
         } else {
             play()
@@ -224,6 +252,7 @@ final class PlaybackController {
     func stopAndClear() {
         activeLoadToken &+= 1
         activeSeekToken &+= 1
+        activePlayToken &+= 1
         wantsAutoplay = false
         isScrubbing = false
         isSeeking = false
