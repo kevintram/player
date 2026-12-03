@@ -1,0 +1,192 @@
+import Foundation
+import Observation
+import SwiftData
+
+struct MediaItemRecord: Identifiable, Hashable, Sendable {
+    let id: UUID
+    let relativePath: String
+    let fingerprint: String
+    let title: String
+    let format: String
+    let isVideo: Bool
+    let duration: Double
+    let position: Double
+    let isPlayed: Bool
+    let artworkFile: String?
+    let dateAdded: Date
+    let importState: ImportState
+
+    var remainingDuration: Double {
+        guard duration.isFinite, position.isFinite else { return 0 }
+        return max(0, duration - position)
+    }
+
+    var playbackProgress: Double {
+        guard duration.isFinite, position.isFinite, duration > 0 else { return 0 }
+        return min(max(position / duration, 0), 1)
+    }
+
+    var subtitleText: String {
+        switch importState {
+        case .waiting:
+            return "\(format) · Waiting"
+        case .importing:
+            return "\(format) · Importing"
+        case .failed:
+            return "\(format) · Failed"
+        case .ready:
+            if isPlayed {
+                return "\(format) · Played"
+            }
+            if position > 0 && duration > 0 {
+                return "\(format) · \(DurationFormatter.formatRemaining(remainingDuration))"
+            }
+            return "\(format) · \(DurationFormatter.formatLength(duration))"
+        }
+    }
+}
+
+enum LibraryFilter: Int, CaseIterable, Sendable {
+    case all
+    case audio
+    case video
+
+    var title: String {
+        switch self {
+        case .all: return "All"
+        case .audio: return "Audio"
+        case .video: return "Video"
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class LibraryStore {
+    private(set) var items: [MediaItemRecord] = []
+    var filter: LibraryFilter = .all
+    private(set) var highlightedIDs: Set<UUID> = []
+
+    var onItemDeleted: (@MainActor (UUID) -> Void)?
+
+    private let dataActor: LibraryDataActor
+    private let fileStore: any FileStoreProtocol
+    private let artworkLoader: ArtworkLoader
+    private var observerToken: (any NSObjectProtocol)?
+    private var highlightTasks: [UUID: Task<Void, Never>] = [:]
+    private var reloadGeneration: UInt64 = 0
+
+    init(
+        dataActor: LibraryDataActor,
+        fileStore: any FileStoreProtocol,
+        artworkLoader: ArtworkLoader
+    ) {
+        self.dataActor = dataActor
+        self.fileStore = fileStore
+        self.artworkLoader = artworkLoader
+
+        observerToken = NotificationCenter.default.addObserver(
+            forName: .libraryDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.reload()
+            }
+        }
+    }
+
+    isolated deinit {
+        for task in highlightTasks.values {
+            task.cancel()
+        }
+        if let observerToken {
+            NotificationCenter.default.removeObserver(observerToken)
+        }
+    }
+
+    var filteredItems: [MediaItemRecord] {
+        switch filter {
+        case .all:
+            return items
+        case .audio:
+            return items.filter { !$0.isVideo }
+        case .video:
+            return items.filter { $0.isVideo }
+        }
+    }
+
+    func item(withID id: UUID) -> MediaItemRecord? {
+        items.first { $0.id == id }
+    }
+
+    func items(matching query: String) -> [MediaItemRecord] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return items.filter { $0.importState == .ready }
+        }
+        let normalizedQuery = Self.normalizeForSearch(trimmed)
+        return items.filter { item in
+            guard item.importState == .ready else { return false }
+            return Self.normalizeForSearch(item.title).contains(normalizedQuery)
+        }
+    }
+
+    func reload() async {
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        guard let records = try? await dataActor.fetchAllLibraryRecords() else { return }
+        guard generation == reloadGeneration else { return }
+        if items != records {
+            items = records
+        }
+    }
+
+    func highlightBriefly(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        for id in ids {
+            highlightedIDs.insert(id)
+            highlightTasks[id]?.cancel()
+            highlightTasks[id] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2.4))
+                guard !Task.isCancelled else { return }
+                self?.highlightedIDs.remove(id)
+                self?.highlightTasks.removeValue(forKey: id)
+            }
+        }
+    }
+
+    func deleteItem(id: UUID) async {
+        guard let item = item(withID: id), item.importState == .ready else { return }
+
+        do {
+            try await dataActor.deleteItem(id: id)
+        } catch {
+            return
+        }
+
+        reloadGeneration &+= 1
+        onItemDeleted?(id)
+
+        if !item.relativePath.isEmpty {
+            try? fileStore.deleteFile(atRelativePath: item.relativePath)
+        }
+        if let artworkFile = item.artworkFile {
+            artworkLoader.evict(filename: artworkFile)
+            try? fileStore.deleteArtwork(filename: artworkFile)
+        }
+
+        highlightedIDs.remove(id)
+        highlightTasks.removeValue(forKey: id)?.cancel()
+        items.removeAll { $0.id == id }
+    }
+
+    func setPlayed(_ isPlayed: Bool, for id: UUID) async {
+        try? await dataActor.updatePlaybackProgress(id: id, position: 0, isPlayed: isPlayed)
+        await reload()
+    }
+
+    private static func normalizeForSearch(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+}

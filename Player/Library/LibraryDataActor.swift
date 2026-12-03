@@ -48,6 +48,38 @@ actor LibraryDataActor {
         }
     }
 
+    func fetchAllLibraryRecords() throws -> [MediaItemRecord] {
+        let context = makeContext()
+        let descriptor = FetchDescriptor<MediaItem>(
+            sortBy: [SortDescriptor(\MediaItem.dateAdded, order: .reverse)]
+        )
+        let items = try context.fetch(descriptor)
+        return items.map { item in
+            MediaItemRecord(
+                id: item.id,
+                relativePath: item.relativePath,
+                fingerprint: item.fingerprint,
+                title: item.title,
+                format: item.format,
+                isVideo: item.isVideo,
+                duration: item.duration,
+                position: item.position,
+                isPlayed: item.isPlayed,
+                artworkFile: item.artworkFile,
+                dateAdded: item.dateAdded,
+                importState: item.importState
+            )
+        }
+    }
+
+    func updatePlaybackProgress(id: UUID, position: Double, isPlayed: Bool) throws {
+        let context = makeContext()
+        guard let item = try fetchItem(id: id, in: context) else { return }
+        item.position = position.isFinite ? max(0, position) : 0
+        item.isPlayed = isPlayed
+        try context.save()
+    }
+
     func insertPlaceholder(
         id: UUID,
         relativePath: String,

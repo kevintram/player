@@ -13,6 +13,8 @@ final class AppEnvironment {
     let mediaInspector: any MediaInspectorProtocol
     let clock: any ClockProtocol
     let settings: SettingsStore
+    let artworkLoader: ArtworkLoader
+    let libraryStore: LibraryStore
     let importService: ImportService
     let librarySync: LibrarySync
 
@@ -31,6 +33,14 @@ final class AppEnvironment {
 
         let sharedDataActor = LibraryDataActor(modelContainer: modelContainer)
         self.dataActor = sharedDataActor
+
+        let artworkLoader = ArtworkLoader(fileStore: fileStore)
+        self.artworkLoader = artworkLoader
+        self.libraryStore = LibraryStore(
+            dataActor: sharedDataActor,
+            fileStore: fileStore,
+            artworkLoader: artworkLoader
+        )
 
         let notifyChange: @Sendable () -> Void = {
             Task { @MainActor in
