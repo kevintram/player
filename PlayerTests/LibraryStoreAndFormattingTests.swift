@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UIKit
 @testable import Player
 
 @MainActor
@@ -237,5 +238,103 @@ struct LibraryStoreAndFormattingTests {
 
         scrubber.setProgress(.nan)
         #expect(scrubber.progress == 0.0)
+    }
+
+    @Test
+    func ambientBackdropComputesLuminanceAndCachesWithEviction() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 600), format: format)
+        let bright = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 600))
+        }
+        let dark = renderer.image { ctx in
+            UIColor.black.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 600))
+        }
+
+        let brightBackdrop = try #require(PlayerViewController.makeBackdrop(from: bright))
+        let darkBackdrop = try #require(PlayerViewController.makeBackdrop(from: dark))
+        #expect(brightBackdrop.luminance > 0.9)
+        #expect(darkBackdrop.luminance < 0.1)
+        #expect(brightBackdrop.image.size == CGSize(width: 96, height: 96))
+
+        // Extreme aspect ratio still yields valid >= 1px output and accurate luminance.
+        let wideRenderer = UIGraphicsImageRenderer(size: CGSize(width: 2000, height: 10), format: format)
+        let wideWhite = wideRenderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 2000, height: 10))
+        }
+        let wideBackdrop = try #require(PlayerViewController.makeBackdrop(from: wideWhite))
+        #expect(wideBackdrop.luminance > 0.9)
+        #expect(wideBackdrop.image.size.height >= 1)
+
+        let loader = ArtworkLoader(fileStore: FakeFileStore())
+        loader.storeBackdrop(brightBackdrop, for: "bright.jpg")
+        let cached = try #require(loader.cachedBackdrop(for: "bright.jpg"))
+        #expect(cached.luminance == brightBackdrop.luminance)
+        loader.evict(filename: "bright.jpg")
+        #expect(loader.cachedBackdrop(for: "bright.jpg") == nil)
+    }
+
+    @Test
+    func playerArtworkShadowPathMatchesBoundsAfterLayoutAndVideoToAudioSwitch() throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let suiteName = "com.kevintram.player.shadow.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            modelContainer: container,
+            fileStore: FakeFileStore(),
+            mediaInspector: FakeMediaInspector(),
+            clock: FakeClock(),
+            settings: SettingsStore(userDefaults: defaults)
+        )
+
+        let videoTrack = MediaItemRecord(
+            id: UUID(),
+            relativePath: "v.mp4",
+            fingerprint: "fp-v",
+            title: "Video",
+            format: "MP4",
+            isVideo: true,
+            duration: 120,
+            position: 0,
+            isPlayed: false,
+            artworkFile: nil,
+            dateAdded: Date(),
+            importState: .ready
+        )
+        let audioTrack = MediaItemRecord(
+            id: UUID(),
+            relativePath: "a.m4a",
+            fingerprint: "fp-a",
+            title: "Audio",
+            format: "M4A",
+            isVideo: false,
+            duration: 120,
+            position: 0,
+            isPlayed: false,
+            artworkFile: nil,
+            dateAdded: Date(),
+            importState: .ready
+        )
+
+        env.playbackController.load(videoTrack, autoplay: false, savePrevious: false)
+        let vc = PlayerViewController(environment: env)
+        vc.loadViewIfNeeded()
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        vc.updateProperties()
+        vc.view.layoutIfNeeded()
+
+        env.playbackController.load(audioTrack, autoplay: false, savePrevious: false)
+        vc.updateProperties()
+        vc.view.layoutIfNeeded()
+
+        let shadowPath = try #require(vc.artworkShadowContainer.layer.shadowPath)
+        #expect(shadowPath.boundingBox == vc.artworkShadowContainer.bounds)
+        #expect(abs(vc.artworkShadowContainer.bounds.width - vc.artworkShadowContainer.bounds.height) < 1)
     }
 }

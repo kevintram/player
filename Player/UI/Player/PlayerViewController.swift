@@ -35,7 +35,7 @@ final class PlayerViewController: UIViewController {
     private let moreButton = UIButton(type: .system)
 
     let mediaContainer = UIView()
-    private let artworkShadowContainer = UIView()
+    let artworkShadowContainer = RoundedShadowContainerView(cornerRadius: 24)
     private let artworkTile = ArtworkTileView(cornerRadius: 24)
     private let videoView = VideoView()
     private let pipButtonGlass = GlassFactory.makeGlassView(style: .clear, cornerRadius: 16, interactive: true)
@@ -639,24 +639,39 @@ final class PlayerViewController: UIViewController {
         }
     }
 
-    struct RenderedBackdrop: Sendable {
-        let image: UIImage
-        let luminance: CGFloat
-    }
-
     private func updateAmbientBackdrop(for artworkFile: String?) {
         guard !isAppInBackground else { return }
         guard currentGlowArtworkFile != artworkFile else { return }
         currentGlowArtworkFile = artworkFile
         glowLoadTask?.cancel()
+        glowLoadTask = nil
 
         guard let artworkFile else {
             applyBackdropScrim(luminance: 0.25)
-            UIView.animate(withDuration: 0.3) {
+            UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState]) {
                 self.backdropImageView.alpha = 0
             } completion: { _ in
                 if self.currentGlowArtworkFile == nil {
                     self.backdropImageView.image = nil
+                }
+            }
+            return
+        }
+
+        if let cached = environment.artworkLoader.cachedBackdrop(for: artworkFile) {
+            applyBackdropScrim(luminance: cached.luminance)
+            if view.window == nil {
+                backdropImageView.layer.removeAllAnimations()
+                backdropImageView.image = cached.image
+                backdropImageView.alpha = 1
+            } else {
+                UIView.transition(
+                    with: backdropImageView,
+                    duration: 0.25,
+                    options: [.transitionCrossDissolve, .beginFromCurrentState]
+                ) {
+                    self.backdropImageView.image = cached.image
+                    self.backdropImageView.alpha = 1
                 }
             }
             return
@@ -687,11 +702,12 @@ final class PlayerViewController: UIViewController {
                 return
             }
 
+            self.environment.artworkLoader.storeBackdrop(rendered, for: artworkFile)
             self.applyBackdropScrim(luminance: rendered.luminance)
             UIView.transition(
                 with: self.backdropImageView,
                 duration: 0.32,
-                options: .transitionCrossDissolve
+                options: [.transitionCrossDissolve, .beginFromCurrentState]
             ) {
                 self.backdropImageView.image = rendered.image
                 self.backdropImageView.alpha = 1
@@ -699,50 +715,58 @@ final class PlayerViewController: UIViewController {
         }
     }
 
-    nonisolated static func makeBackdrop(from image: UIImage) -> RenderedBackdrop? {
+    nonisolated static func makeBackdrop(from image: UIImage) -> ArtworkLoader.AmbientBackdrop? {
         PerformanceSignposts.measure(PerformanceSignposts.backdropRender) {
-            guard let ciImage = CIImage(image: image) else { return nil }
-            let extent = ciImage.extent
-            guard extent.width > 0, extent.height > 0 else { return nil }
+            guard var ciImage = CIImage(image: image) else { return nil }
+            let rawExtent = ciImage.extent
+            guard !rawExtent.isEmpty, !rawExtent.isInfinite, rawExtent.width > 0, rawExtent.height > 0 else {
+                return nil
+            }
+            if rawExtent.origin != .zero {
+                ciImage = ciImage.transformed(
+                    by: CGAffineTransform(translationX: -rawExtent.origin.x, y: -rawExtent.origin.y)
+                )
+            }
 
-            // Measure average relative luminance so the dark scrim adapts cleanly to bright vs dark art.
-            let luminance = averageLuminance(of: ciImage)
-
-            // Downsample, gently enrich saturation, and heavily Gaussian-blur to create an
-            // Apple Podcasts-style full-bleed color wash from the artwork.
+            // Clamp before scaling to prevent transparent black edge bleed, then crop to a valid
+            // >= 1px integer rect before measuring average luminance and applying Gaussian blur.
             let targetSide: CGFloat = 96
-            let scale = min(targetSide / extent.width, targetSide / extent.height, 1.0)
-            let scaled = ciImage
-                .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let scale = min(targetSide / rawExtent.width, targetSide / rawExtent.height, 1.0)
+            let targetWidth = max(1, floor(rawExtent.width * scale))
+            let targetHeight = max(1, floor(rawExtent.height * scale))
+            let cropRect = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+            let scaleX = targetWidth / rawExtent.width
+            let scaleY = targetHeight / rawExtent.height
+
+            let downsampled = ciImage
                 .clampedToExtent()
+                .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                .cropped(to: cropRect)
+            let luminance = averageLuminance(of: downsampled)
+
+            let clamped = downsampled.clampedToExtent()
 
             let colorAdjusted: CIImage
             if let controls = CIFilter(name: "CIColorControls") {
-                controls.setValue(scaled, forKey: kCIInputImageKey)
+                controls.setValue(clamped, forKey: kCIInputImageKey)
                 controls.setValue(1.32, forKey: kCIInputSaturationKey)
                 controls.setValue(-0.04, forKey: kCIInputBrightnessKey)
                 controls.setValue(1.06, forKey: kCIInputContrastKey)
-                colorAdjusted = controls.outputImage ?? scaled
+                colorAdjusted = controls.outputImage ?? clamped
             } else {
-                colorAdjusted = scaled
+                colorAdjusted = clamped
             }
 
             let blur = CIFilter(name: "CIGaussianBlur")
             blur?.setValue(colorAdjusted, forKey: kCIInputImageKey)
             blur?.setValue(24.0, forKey: kCIInputRadiusKey)
 
-            let cropRect = CGRect(
-                x: 0,
-                y: 0,
-                width: max(1, floor(extent.width * scale)),
-                height: max(1, floor(extent.height * scale))
-            ).integral
             guard let output = blur?.outputImage?.cropped(to: cropRect),
                   let rendered = ambientCIContext.createCGImage(output, from: cropRect) else {
                 return nil
             }
             let uiImage = UIImage(cgImage: rendered, scale: 1, orientation: image.imageOrientation)
-            return RenderedBackdrop(image: uiImage, luminance: luminance)
+            return ArtworkLoader.AmbientBackdrop(image: uiImage, luminance: luminance)
         }
     }
 
@@ -913,6 +937,32 @@ extension PlayerViewController: AVPictureInPictureControllerDelegate {
             } else {
                 completion(true)
             }
+        }
+    }
+}
+
+final class RoundedShadowContainerView: UIView {
+    private let cornerRadius: CGFloat
+    private var lastShadowBounds: CGRect = .zero
+
+    init(cornerRadius: CGFloat) {
+        self.cornerRadius = cornerRadius
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds != lastShadowBounds else { return }
+        lastShadowBounds = bounds
+        if bounds.isEmpty {
+            layer.shadowPath = nil
+        } else {
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: cornerRadius).cgPath
         }
     }
 }

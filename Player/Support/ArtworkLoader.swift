@@ -2,8 +2,19 @@ import UIKit
 
 @MainActor
 final class ArtworkLoader {
+    struct AmbientBackdrop: Sendable {
+        let image: UIImage
+        let luminance: CGFloat
+    }
+
+    private final class BackdropBox {
+        let value: AmbientBackdrop
+        init(_ value: AmbientBackdrop) { self.value = value }
+    }
+
     private let fileStore: any FileStoreProtocol
     private let cache = NSCache<NSString, UIImage>()
+    private let backdropCache = NSCache<NSString, BackdropBox>()
     private var inFlightTasks: [String: Task<UIImage?, Never>] = [:]
     private var missingFilenames = Set<String>()
 
@@ -11,6 +22,18 @@ final class ArtworkLoader {
         self.fileStore = fileStore
         cache.countLimit = 120
         cache.totalCostLimit = 64 * 1024 * 1024 // 64 MB decoded pixel budget
+        backdropCache.countLimit = 40
+        backdropCache.totalCostLimit = 4 * 1024 * 1024
+    }
+
+    func cachedBackdrop(for filename: String) -> AmbientBackdrop? {
+        backdropCache.object(forKey: filename as NSString)?.value
+    }
+
+    func storeBackdrop(_ backdrop: AmbientBackdrop, for filename: String) {
+        let img = backdrop.image
+        let cost = Int(img.size.width * img.scale * img.size.height * img.scale * 4)
+        backdropCache.setObject(BackdropBox(backdrop), forKey: filename as NSString, cost: max(cost, 1))
     }
 
     func cachedImage(for filename: String) -> UIImage? {
@@ -56,6 +79,7 @@ final class ArtworkLoader {
 
     func evict(filename: String) {
         cache.removeObject(forKey: filename as NSString)
+        backdropCache.removeObject(forKey: filename as NSString)
         missingFilenames.remove(filename)
     }
 }
