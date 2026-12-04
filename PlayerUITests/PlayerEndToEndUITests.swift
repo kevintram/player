@@ -131,6 +131,15 @@ final class PlayerEndToEndUITests: XCTestCase {
         XCTAssertEqual(readout.label, "Playback speed, 2×")
         readout.tap()
         XCTAssertEqual(readout.label, "Playback speed, 0.8×")
+        let increaseSpeed = app.buttons["Increase speed"]
+        let decreaseSpeed = app.buttons["Decrease speed"]
+        XCTAssertFalse(decreaseSpeed.isEnabled)
+        increaseSpeed.tap()
+        XCTAssertEqual(readout.label, "Playback speed, 1×")
+        increaseSpeed.tap()
+        XCTAssertEqual(readout.label, "Playback speed, 1.3×")
+        decreaseSpeed.tap()
+        XCTAssertEqual(readout.label, "Playback speed, 1×")
         preset15.tap()
         sleep(1)
         capture("05_speed_popover")

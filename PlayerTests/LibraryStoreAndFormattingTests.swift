@@ -524,5 +524,36 @@ struct LibraryStoreAndFormattingTests {
             #expect(vc.readoutButton.attributedTitle(for: .normal)?.string == expectedText)
             #expect(vc.readoutButton.accessibilityLabel == "Playback speed, \(expectedText)")
         }
+
+        // Step buttons (+/-) step forward/backward through presets and disable at ends (0.8 and 2.0).
+        #expect(SpeedPopoverViewController.previousStepSpeed(before: 0.5) == nil)
+        #expect(SpeedPopoverViewController.previousStepSpeed(before: 0.8) == nil)
+        #expect(SpeedPopoverViewController.previousStepSpeed(before: 1.2) == 1.0)
+        #expect(SpeedPopoverViewController.previousStepSpeed(before: 2.5) == 2.0)
+        #expect(SpeedPopoverViewController.nextStepSpeed(after: 0.5) == 0.8)
+        #expect(SpeedPopoverViewController.nextStepSpeed(after: 1.2) == 1.3)
+        #expect(SpeedPopoverViewController.nextStepSpeed(after: 2.0) == nil)
+        #expect(SpeedPopoverViewController.nextStepSpeed(after: 2.5) == nil)
+
+        env.playbackController.setSpeed(0.8)
+        vc.updateProperties()
+        #expect(!vc.decrementButton.isEnabled)
+        #expect(vc.incrementButton.isEnabled)
+
+        for expectedRate in [1.0, 1.3, 1.5, 1.8, 2.0] {
+            vc.incrementButton.sendActions(for: .touchUpInside)
+            vc.updateProperties()
+            #expect(abs(env.playbackController.rate - expectedRate) < 0.001)
+        }
+        #expect(vc.decrementButton.isEnabled)
+        #expect(!vc.incrementButton.isEnabled)
+
+        for expectedRate in [1.8, 1.5, 1.3, 1.0, 0.8] {
+            vc.decrementButton.sendActions(for: .touchUpInside)
+            vc.updateProperties()
+            #expect(abs(env.playbackController.rate - expectedRate) < 0.001)
+        }
+        #expect(!vc.decrementButton.isEnabled)
+        #expect(vc.incrementButton.isEnabled)
     }
 }

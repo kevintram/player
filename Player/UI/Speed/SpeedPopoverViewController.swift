@@ -28,18 +28,24 @@ final class SpeedPopoverViewController: UIViewController {
         (2.0, "2")
     ]
 
+    static func nextStepSpeed(after currentSpeed: Double) -> Double? {
+        guard currentSpeed.isFinite else { return presets.first?.value }
+        return presets.first(where: { $0.value > currentSpeed + 0.01 })?.value
+    }
+
+    static func previousStepSpeed(before currentSpeed: Double) -> Double? {
+        guard currentSpeed.isFinite else { return presets.last?.value }
+        return presets.last(where: { $0.value < currentSpeed - 0.01 })?.value
+    }
+
     static func nextPresetSpeed(after currentSpeed: Double) -> Double {
-        guard currentSpeed.isFinite else { return presets[0].value }
-        if let next = presets.first(where: { $0.value > currentSpeed + 0.01 }) {
-            return next.value
-        }
-        return presets[0].value
+        nextStepSpeed(after: currentSpeed) ?? presets[0].value
     }
 
     private let playbackController: PlaybackController
-    private let decrementButton = UIButton(type: .system)
+    internal let decrementButton = UIButton(type: .system)
     internal let readoutButton: UIButton = ReadoutButton(type: .custom)
-    private let incrementButton = UIButton(type: .system)
+    internal let incrementButton = UIButton(type: .system)
     private var presetButtons: [(value: Double, button: UIButton)] = []
 
     var onDismiss: (() -> Void)?
@@ -75,13 +81,13 @@ final class SpeedPopoverViewController: UIViewController {
 
     private func setupViews() {
         configureStepButton(decrementButton, symbol: "minus", accessibilityLabel: "Decrease speed") { [weak self] in
-            guard let self else { return }
-            self.playbackController.setSpeed(self.playbackController.rate - 0.1)
+            guard let self, let previous = Self.previousStepSpeed(before: self.playbackController.rate) else { return }
+            self.playbackController.setSpeed(previous)
         }
 
         configureStepButton(incrementButton, symbol: "plus", accessibilityLabel: "Increase speed") { [weak self] in
-            guard let self else { return }
-            self.playbackController.setSpeed(self.playbackController.rate + 0.1)
+            guard let self, let next = Self.nextStepSpeed(after: self.playbackController.rate) else { return }
+            self.playbackController.setSpeed(next)
         }
 
         readoutButton.accessibilityIdentifier = "speedReadoutButton"
@@ -173,8 +179,8 @@ final class SpeedPopoverViewController: UIViewController {
             for: .normal
         )
         readoutButton.accessibilityLabel = "Playback speed, \(formatted)"
-        decrementButton.isEnabled = speed > SettingsStore.minSpeed + 0.01
-        incrementButton.isEnabled = speed < SettingsStore.maxSpeed - 0.01
+        decrementButton.isEnabled = Self.previousStepSpeed(before: speed) != nil
+        incrementButton.isEnabled = Self.nextStepSpeed(after: speed) != nil
 
         for (value, button) in presetButtons {
             let isSelected = abs(speed - value) < 0.01
