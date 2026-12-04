@@ -228,6 +228,15 @@ final class RootTabBarController: UITabBarController {
 
     func presentPlayer() {
         guard environment.playbackController.currentItem != nil else { return }
+        // A tap while the player is still closing would otherwise be dropped.
+        if let closing = presentedViewController, closing.isBeingDismissed,
+           let coordinator = closing.transitionCoordinator {
+            coordinator.animate(alongsideTransition: nil) { [weak self] context in
+                guard !context.isCancelled else { return }
+                self?.presentPlayer()
+            }
+            return
+        }
         guard presentedPlayer?.presentingViewController == nil,
               presentedViewController == nil,
               view.window != nil else { return }
