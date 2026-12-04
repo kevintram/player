@@ -53,9 +53,11 @@ final class PlayerViewController: UIViewController {
     private let elapsedLabel = UILabel()
     private let remainingLabel = UILabel()
 
-    internal let skipBackButton = TransportControlButton()
-    internal let playPauseButton = TransportControlButton()
-    internal let skipForwardButton = TransportControlButton()
+    internal let skipBackButton = TransportControlButton(style: .skip(seconds: 15, direction: .counterClockwise))
+    internal let playPauseButton = TransportControlButton(
+        style: .playPause(playImage: PlayerViewController.playButtonIcon, pauseImage: PlayerViewController.pauseButtonIcon)
+    )
+    internal let skipForwardButton = TransportControlButton(style: .skip(seconds: 30, direction: .clockwise))
     let toolbarView = PlayerToolbarView()
     private var routePickerView: AVRoutePickerView?
 
@@ -534,13 +536,11 @@ final class PlayerViewController: UIViewController {
     }
 
     private func setupTransport() {
-        let skipConfig = UIImage.SymbolConfiguration(pointSize: 32, weight: .regular)
-        skipBackButton.setImage(UIImage(systemName: "gobackward.15", withConfiguration: skipConfig), animated: false)
         skipBackButton.tintColor = ThemeColors.primaryInk
         skipBackButton.accessibilityLabel = "Skip Back 15 Seconds"
         skipBackButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.skipBackButton.triggerSkipSpin(.counterClockwise)
+            self.skipBackButton.triggerSkipAnimation()
             self.environment.playbackController.skipBackward(seconds: 15)
         }, for: .touchUpInside)
 
@@ -549,12 +549,11 @@ final class PlayerViewController: UIViewController {
             self?.environment.playbackController.togglePlayPause()
         }, for: .touchUpInside)
 
-        skipForwardButton.setImage(UIImage(systemName: "goforward.30", withConfiguration: skipConfig), animated: false)
         skipForwardButton.tintColor = ThemeColors.primaryInk
         skipForwardButton.accessibilityLabel = "Skip Forward 30 Seconds"
         skipForwardButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.skipForwardButton.triggerSkipSpin(.clockwise)
+            self.skipForwardButton.triggerSkipAnimation()
             self.environment.playbackController.skipForward(seconds: 30)
         }, for: .touchUpInside)
 
@@ -652,10 +651,7 @@ final class PlayerViewController: UIViewController {
         if lastRenderedIsPlaying != isPlaying {
             let shouldAnimate = lastRenderedIsPlaying != nil && isPlayerVisible && !isAppInBackground
             lastRenderedIsPlaying = isPlaying
-            playPauseButton.setImage(
-                isPlaying ? Self.pauseButtonIcon : Self.playButtonIcon,
-                animated: shouldAnimate
-            )
+            playPauseButton.setPlaying(isPlaying, animated: shouldAnimate)
             playPauseButton.accessibilityLabel = isPlaying ? "Pause" : "Play"
         }
 

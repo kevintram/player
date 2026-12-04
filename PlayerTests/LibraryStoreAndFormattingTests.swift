@@ -629,29 +629,36 @@ struct LibraryStoreAndFormattingTests {
         #expect(vc.playPauseButton.accessibilityTraits.contains(.button))
         #expect(vc.playPauseButton.accessibilityLabel == "Play")
 
-        // Play/Pause toggles update both accessibilityLabel and symbol image while visible on-window.
-        let playImage = try #require(vc.playPauseButton.image)
+        // Play/Pause toggles update both accessibilityLabel and rendered glyph opacity/images while visible on-window.
+        #expect(vc.playPauseButton.playPauseImagesLoadedForTesting)
+        #expect(!vc.playPauseButton.isShowingPauseForTesting)
         env.playbackController.play()
         vc.updateProperties()
         #expect(vc.playPauseButton.accessibilityLabel == "Pause")
-        let pauseImage = try #require(vc.playPauseButton.image)
-        #expect(pauseImage != playImage)
+        #expect(vc.playPauseButton.isShowingPauseForTesting)
 
         env.playbackController.pause()
         vc.updateProperties()
         #expect(vc.playPauseButton.accessibilityLabel == "Play")
-        #expect(vc.playPauseButton.image == playImage)
+        #expect(!vc.playPauseButton.isShowingPauseForTesting)
 
-        // Rapid skip taps and press/release transitions update highlight, transform, and playback position.
+        // Tint color propagates synchronously to SkipIntervalGlyphView's CGColor stroke.
+        #expect(vc.skipForwardButton.skipRingStrokeColorForTesting != nil)
+
+        // Rapid skip taps stack additive spin animations, attach strokeWhip, and advance playback position.
         vc.skipForwardButton.isHighlighted = true
         #expect(vc.skipForwardButton.highlightAlphaForTesting == 1)
         vc.skipForwardButton.isHighlighted = false
         #expect(vc.skipForwardButton.highlightAlphaForTesting == 0)
         vc.skipForwardButton.sendActions(for: .touchUpInside)
         vc.skipForwardButton.sendActions(for: .touchUpInside)
+        #expect(vc.skipForwardButton.activeSkipSpinAnimationCountForTesting == 2)
+        #expect(vc.skipForwardButton.hasActiveStrokeWhipForTesting)
         #expect(abs(env.playbackController.position - 160) < 0.01)
 
         vc.skipBackButton.sendActions(for: .touchUpInside)
+        #expect(vc.skipBackButton.activeSkipSpinAnimationCountForTesting == 1)
+        #expect(vc.skipBackButton.hasActiveStrokeWhipForTesting)
         #expect(abs(env.playbackController.position - 145) < 0.01)
 
         // Disabling while highlighted clears isHighlighted, highlight pill, and transform.
@@ -664,12 +671,14 @@ struct LibraryStoreAndFormattingTests {
         vc.skipBackButton.isEnabled = true
         #expect(!vc.skipBackButton.accessibilityTraits.contains(.notEnabled))
 
-        // Backgrounding while highlighted resets transient state cleanly without wedging isHighlighted.
+        // Backgrounding while highlighted resets transient state, spin animations, and strokeWhip cleanly.
         vc.skipForwardButton.isHighlighted = true
         vc.handleDidEnterBackground()
         #expect(!vc.skipForwardButton.isHighlighted)
         #expect(vc.skipForwardButton.highlightAlphaForTesting == 0)
         #expect(vc.skipForwardButton.iconTransformForTesting == .identity)
+        #expect(vc.skipForwardButton.activeSkipSpinAnimationCountForTesting == 0)
+        #expect(!vc.skipForwardButton.hasActiveStrokeWhipForTesting)
         vc.handleWillEnterForeground()
     }
 }
