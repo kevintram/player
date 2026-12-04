@@ -8,6 +8,7 @@ import UIKit
 @Observable
 final class PlaybackController {
     let player: AVPlayer
+    let levelMeter: AudioLevelMeter
 
     /// Snapshot of the currently loaded item. Live playback progress lives on `position`
     /// rather than `currentItem.position` so periodic saves do not invalidate track-level UI observers.
@@ -56,7 +57,8 @@ final class PlaybackController {
         settings: SettingsStore,
         clock: any ClockProtocol,
         queueStore: QueueStore,
-        player: AVPlayer = AVPlayer()
+        player: AVPlayer = AVPlayer(),
+        levelMeter: AudioLevelMeter = AudioLevelMeter()
     ) {
         self.dataActor = dataActor
         self.fileStore = fileStore
@@ -64,6 +66,7 @@ final class PlaybackController {
         self.clock = clock
         self.queueStore = queueStore
         self.player = player
+        self.levelMeter = levelMeter
         self.rate = settings.playbackSpeed
 
         self.player.defaultRate = Float(self.rate)
@@ -131,6 +134,7 @@ final class PlaybackController {
 
         player.defaultRate = Float(rate)
         player.replaceCurrentItem(with: playerItem)
+        levelMeter.attach(to: playerItem)
         onItemLoaded?(item.isVideo)
 
         if startPosition > 0 {
@@ -304,6 +308,7 @@ final class PlaybackController {
         isSeeking = false
         player.pause()
         player.replaceCurrentItem(with: nil)
+        levelMeter.detach()
         currentItem = nil
         isPlaying = false
         position = 0

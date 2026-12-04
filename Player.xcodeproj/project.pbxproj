@@ -42,6 +42,7 @@
 		8217855ABA86B9C007B798FD /* SearchViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 098D79283D610BA13E368F9B /* SearchViewController.swift */; };
 		82DF204E213D61D1E9A82360 /* FakeClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 458AF72FAF35BACA34F1E713 /* FakeClock.swift */; };
 		866AC01337BF3E91D9889FEA /* AppGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E724C2D9FBC1734DDA83C29 /* AppGroup.swift */; };
+		88087A3D3EAA186DAD1FC433 /* AudioLevelMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE3FAF900DDF844BE9832C68 /* AudioLevelMeter.swift */; };
 		8969FD6E3999FC0F676A5B33 /* MediaItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33A9B696A1A67840EF709E36 /* MediaItem.swift */; };
 		8BCC04C85E4475809B75D09D /* AudioSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = E67122431AD605BE4E7BF288 /* AudioSessionService.swift */; };
 		8BDCD679AA094590EDD07A91 /* DurationFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 406730C1498764E840CD8335 /* DurationFormatter.swift */; };
@@ -167,6 +168,7 @@
 		DA4FE54A26B7837DEE5B480A /* SettingsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsStore.swift; sourceTree = "<group>"; };
 		DAE668530B91FAB8DA8A80D9 /* PerformanceSignposts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceSignposts.swift; sourceTree = "<group>"; };
 		DB920819D895AB03336BF435 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIcon.icon; sourceTree = "<group>"; };
+		DE3FAF900DDF844BE9832C68 /* AudioLevelMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioLevelMeter.swift; sourceTree = "<group>"; };
 		DF16FB193C76AFF27E9811DA /* MiniPlayerAccessoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniPlayerAccessoryView.swift; sourceTree = "<group>"; };
 		E005347D08A36F6732798869 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E35F3A24ADE3ECBA5CE0D250 /* MediaItemCell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaItemCell.swift; sourceTree = "<group>"; };
@@ -315,6 +317,7 @@
 		C9D8F20E2D8A42E07D4D7F45 /* Playback */ = {
 			isa = PBXGroup;
 			children = (
+				DE3FAF900DDF844BE9832C68 /* AudioLevelMeter.swift */,
 				E67122431AD605BE4E7BF288 /* AudioSessionService.swift */,
 				544CE2940526053208495AC9 /* NowPlayingService.swift */,
 				5ED8BBB0AD124057851A8BBA /* PlaybackController.swift */,
@@ -565,6 +568,7 @@
 				866AC01337BF3E91D9889FEA /* AppGroup.swift in Sources */,
 				1EB2131B5395F828E6AF1A50 /* ArtworkLoader.swift in Sources */,
 				E91F8BFB69814199D6B1824E /* ArtworkTileView.swift in Sources */,
+				88087A3D3EAA186DAD1FC433 /* AudioLevelMeter.swift in Sources */,
 				8BCC04C85E4475809B75D09D /* AudioSessionService.swift in Sources */,
 				98A016F0F55A22476363199C /* CollectionsViewController.swift in Sources */,
 				8BDCD679AA094590EDD07A91 /* DurationFormatter.swift in Sources */,
