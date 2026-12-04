@@ -473,4 +473,56 @@ struct LibraryStoreAndFormattingTests {
         loader.cancelPrefetch(filenames: ["cover.jpg"], bucket: .thumbnail)
         #expect(await promoted != nil)
     }
+
+    @Test
+    func speedPopoverReadoutTapCyclesThroughPresetsAndWrapsAround() throws {
+        // Pure cycling math: exact presets, between presets, out-of-range, and non-finite.
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 0.5) == 0.8)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 0.8) == 1.0)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 1.0) == 1.3)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 1.1) == 1.3)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 1.3) == 1.5)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 1.4) == 1.5)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 1.5) == 1.8)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 1.8) == 2.0)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 2.0) == 0.8)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: 2.5) == 0.8)
+        #expect(SpeedPopoverViewController.nextPresetSpeed(after: .nan) == 0.8)
+
+        // End-to-end UI control: tapping readoutButton advances PlaybackController.rate and updates label.
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let suiteName = "com.kevintram.player.speedcycle.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            modelContainer: container,
+            fileStore: FakeFileStore(),
+            mediaInspector: FakeMediaInspector(),
+            clock: FakeClock(),
+            settings: SettingsStore(userDefaults: defaults)
+        )
+        env.playbackController.setSpeed(1.0)
+
+        let vc = SpeedPopoverViewController(playbackController: env.playbackController)
+        vc.loadViewIfNeeded()
+        vc.updateProperties()
+        #expect(vc.readoutButton.attributedTitle(for: .normal)?.string == "1×")
+
+        let expectedCycle: [(Double, String)] = [
+            (1.3, "1.3×"),
+            (1.5, "1.5×"),
+            (1.8, "1.8×"),
+            (2.0, "2×"),
+            (0.8, "0.8×"),
+            (1.0, "1×")
+        ]
+        for (expectedRate, expectedText) in expectedCycle {
+            vc.readoutButton.sendActions(for: .touchUpInside)
+            vc.updateProperties()
+            #expect(abs(env.playbackController.rate - expectedRate) < 0.001)
+            #expect(vc.readoutButton.attributedTitle(for: .normal)?.string == expectedText)
+            #expect(vc.readoutButton.accessibilityLabel == "Playback speed, \(expectedText)")
+        }
+    }
 }

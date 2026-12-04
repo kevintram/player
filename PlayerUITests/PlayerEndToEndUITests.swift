@@ -117,10 +117,20 @@ final class PlayerEndToEndUITests: XCTestCase {
         sleep(1)
         capture("02_player_audio")
 
-        // 4. Open Speed Popover & select 1.5x
+        // 4. Open Speed Popover, select 1.5x, and verify tapping readout cycles through presets
         speedButton.tap()
         let preset15 = app.buttons["1.5"]
         XCTAssertTrue(preset15.waitForExistence(timeout: 3))
+        preset15.tap()
+        let readout = app.buttons["speedReadoutButton"]
+        XCTAssertTrue(readout.waitForExistence(timeout: 3))
+        XCTAssertEqual(readout.label, "Playback speed, 1.5×")
+        readout.tap()
+        XCTAssertEqual(readout.label, "Playback speed, 1.8×")
+        readout.tap()
+        XCTAssertEqual(readout.label, "Playback speed, 2×")
+        readout.tap()
+        XCTAssertEqual(readout.label, "Playback speed, 0.8×")
         preset15.tap()
         sleep(1)
         capture("05_speed_popover")

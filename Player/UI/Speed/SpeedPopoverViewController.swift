@@ -1,7 +1,25 @@
 import UIKit
 
 final class SpeedPopoverViewController: UIViewController {
-    private static let presets: [(value: Double, label: String)] = [
+    private final class ReadoutButton: UIButton {
+        override var isHighlighted: Bool {
+            didSet {
+                guard isHighlighted != oldValue else { return }
+                let scale: CGFloat = isHighlighted ? 0.95 : 1.0
+                let targetAlpha: CGFloat = isHighlighted ? 0.55 : 1.0
+                UIView.animate(
+                    withDuration: 0.12,
+                    delay: 0,
+                    options: [.beginFromCurrentState, .allowUserInteraction]
+                ) {
+                    self.transform = CGAffineTransform(scaleX: scale, y: scale)
+                    self.alpha = targetAlpha
+                }
+            }
+        }
+    }
+
+    static let presets: [(value: Double, label: String)] = [
         (0.8, "0.8"),
         (1.0, "1×"),
         (1.3, "1.3"),
@@ -10,9 +28,17 @@ final class SpeedPopoverViewController: UIViewController {
         (2.0, "2")
     ]
 
+    static func nextPresetSpeed(after currentSpeed: Double) -> Double {
+        guard currentSpeed.isFinite else { return presets[0].value }
+        if let next = presets.first(where: { $0.value > currentSpeed + 0.01 }) {
+            return next.value
+        }
+        return presets[0].value
+    }
+
     private let playbackController: PlaybackController
     private let decrementButton = UIButton(type: .system)
-    private let readoutLabel = UILabel()
+    internal let readoutButton: UIButton = ReadoutButton(type: .custom)
     private let incrementButton = UIButton(type: .system)
     private var presetButtons: [(value: Double, button: UIButton)] = []
 
@@ -58,11 +84,19 @@ final class SpeedPopoverViewController: UIViewController {
             self.playbackController.setSpeed(self.playbackController.rate + 0.1)
         }
 
-        readoutLabel.font = .monospacedDigitSystemFont(ofSize: 36, weight: .semibold)
-        readoutLabel.textColor = ThemeColors.primaryInk
-        readoutLabel.textAlignment = .center
+        readoutButton.accessibilityIdentifier = "speedReadoutButton"
+        readoutButton.accessibilityHint = "Cycles through speed presets"
+        readoutButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            let nextSpeed = Self.nextPresetSpeed(after: self.playbackController.rate)
+            self.playbackController.setSpeed(nextSpeed)
+        }, for: .touchUpInside)
+        NSLayoutConstraint.activate([
+            readoutButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            readoutButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 88)
+        ])
 
-        let topRow = UIStackView(arrangedSubviews: [decrementButton, readoutLabel, incrementButton])
+        let topRow = UIStackView(arrangedSubviews: [decrementButton, readoutButton, incrementButton])
         topRow.axis = .horizontal
         topRow.alignment = .center
         topRow.distribution = .equalSpacing
@@ -127,14 +161,18 @@ final class SpeedPopoverViewController: UIViewController {
 
     private func updateUI(for speed: Double) {
         let formatted = DurationFormatter.formatSpeed(speed)
-        readoutLabel.attributedText = NSAttributedString(
-            string: formatted,
-            attributes: [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 36, weight: .semibold),
-                .foregroundColor: ThemeColors.primaryInk,
-                .kern: -1.2
-            ]
+        readoutButton.setAttributedTitle(
+            NSAttributedString(
+                string: formatted,
+                attributes: [
+                    .font: UIFont.monospacedDigitSystemFont(ofSize: 36, weight: .semibold),
+                    .foregroundColor: ThemeColors.primaryInk,
+                    .kern: -1.2
+                ]
+            ),
+            for: .normal
         )
+        readoutButton.accessibilityLabel = "Playback speed, \(formatted)"
         decrementButton.isEnabled = speed > SettingsStore.minSpeed + 0.01
         incrementButton.isEnabled = speed < SettingsStore.maxSpeed - 0.01
 
