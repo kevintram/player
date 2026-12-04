@@ -272,6 +272,15 @@ actor LibrarySync {
                 continue
             }
 
+            // Check present/in-flight fingerprints BEFORE missingByFingerprint so an active import's
+            // newly moved file in Documents/ can never be hijacked by a previously deleted row.
+            if presentFingerprints.contains(fingerprint) {
+                if isFromIncoming {
+                    try? fileStore.deleteFile(atRelativePath: relativePath)
+                }
+                continue
+            }
+
             if var candidates = missingByFingerprint[fingerprint], !candidates.isEmpty {
                 let matched = candidates.removeFirst()
                 do {
@@ -283,13 +292,6 @@ actor LibrarySync {
                     scheduleThrottledNotify()
                 } catch {
                     failures.append(ImportFailure(filename: fileURL.lastPathComponent, reason: .unreadableFile))
-                }
-                continue
-            }
-
-            if presentFingerprints.contains(fingerprint) {
-                if isFromIncoming {
-                    try? fileStore.deleteFile(atRelativePath: relativePath)
                 }
                 continue
             }

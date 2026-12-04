@@ -1,4 +1,5 @@
 import PhotosUI
+import Synchronization
 import UIKit
 import UniformTypeIdentifiers
 
@@ -99,70 +100,171 @@ extension ImportCoordinator: PHPickerViewControllerDelegate {
                 return
             }
 
-            let providers = results.map(\.itemProvider)
+            let sources = PhotoStagingHelper.makeDeferredSources(
+                from: results,
+                stagingDir: stagingDir
+            )
             let service = self.importService
 
             Task { @MainActor in
-                let (stagedURLs, stagingFailures) = await PhotoStagingHelper.stagePickedVideos(
-                    providers: providers,
-                    into: stagingDir
-                )
-                let importResult = await service.importFiles(urls: stagedURLs)
-                try? FileManager.default.removeItem(at: stagingDir)
-
-                let combined = ImportBatchResult(
-                    importedIDs: importResult.importedIDs,
-                    skippedDuplicates: importResult.skippedDuplicates,
-                    failures: stagingFailures + importResult.failures
-                )
-                completion?(combined)
+                defer {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                }
+                let importResult = await service.importDeferredSources(sources)
+                completion?(importResult)
             }
         }
     }
 }
 
-/// Helper whose file-copy routines are `nonisolated` so `NSItemProvider` XPC callbacks never touch `@MainActor`.
-private enum PhotoStagingHelper {
-    @MainActor
-    static func stagePickedVideos(
-        providers: [NSItemProvider],
-        into stagingDir: URL
-    ) async -> ([URL], [ImportFailure]) {
-        var stagedURLs: [URL] = []
-        var failures: [ImportFailure] = []
+/// Holds a non-Sendable `NSItemProvider` on `@MainActor` so it can cross into `@Sendable` deferred-import closures safely.
+@MainActor
+private final class MainActorProviderBox {
+    let provider: NSItemProvider
+    init(_ provider: NSItemProvider) {
+        self.provider = provider
+    }
+}
 
-        for (index, provider) in providers.enumerated() {
-            let suggestedName = provider.suggestedName ?? "Video \(index + 1)"
+/// Helper whose file-copy routines are `nonisolated` so `NSItemProvider` XPC callbacks never touch `@MainActor`.
+internal enum PhotoStagingHelper {
+    @MainActor
+    static func makeDeferredSources(
+        from results: [PHPickerResult],
+        stagingDir: URL
+    ) -> [DeferredImportSource] {
+        results.enumerated().map { index, result in
+            let provider = result.itemProvider
+            let suggestedName = normalizedSuggestedName(provider.suggestedName, fallbackIndex: index + 1)
             let typeID = provider.registeredTypeIdentifiers.first { id in
                 UTType(id)?.conforms(to: .movie) == true
             } ?? UTType.movie.identifier
+            let initialFormat = inferredVideoFormat(
+                suggestedName: suggestedName,
+                typeIdentifier: typeID
+            )
+            let fallbackTitle = cleanFallbackTitle(from: suggestedName)
+            let providerBox = MainActorProviderBox(provider)
 
-            let staged: Result<URL, Error> = await withCheckedContinuation { continuation in
-                provider.loadFileRepresentation(forTypeIdentifier: typeID) { tempURL, error in
-                    let result = copyFromTempURL(
-                        tempURL: tempURL,
-                        error: error,
-                        suggestedName: suggestedName,
-                        stagingDir: stagingDir
-                    )
-                    continuation.resume(returning: result)
-                }
-            }
-
-            switch staged {
-            case .success(let url):
-                stagedURLs.append(url)
-            case .failure(let error):
-                failures.append(
-                    ImportFailure(
-                        filename: suggestedName,
-                        reason: ImportFailureReason.from(error)
-                    )
+            return DeferredImportSource(
+                suggestedFilename: suggestedName,
+                format: initialFormat,
+                fallbackTitle: fallbackTitle
+            ) { onProgress in
+                try await exportPickedVideo(
+                    providerBox: providerBox,
+                    typeID: typeID,
+                    suggestedName: suggestedName,
+                    stagingDir: stagingDir,
+                    onProgress: onProgress
                 )
             }
         }
+    }
 
-        return (stagedURLs, failures)
+    private struct ExportState {
+        var progress: Progress?
+        var observation: NSKeyValueObservation?
+        var completed = false
+        var resumed = false
+        var cancelled = false
+    }
+
+    private nonisolated static func exportPickedVideo(
+        providerBox: MainActorProviderBox,
+        typeID: String,
+        suggestedName: String,
+        stagingDir: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        try Task.checkCancellation()
+        let exportState = Mutex(ExportState())
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                func resumeOnce(with result: Result<URL, Error>) {
+                    let shouldResume = exportState.withLock { state -> Bool in
+                        guard !state.resumed else { return false }
+                        state.resumed = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(with: result)
+                    }
+                }
+
+                Task { @MainActor in
+                    let alreadyCancelled = exportState.withLock { state -> Bool in
+                        if state.cancelled {
+                            state.completed = true
+                            return true
+                        }
+                        return false
+                    }
+                    if alreadyCancelled {
+                        resumeOnce(with: .failure(CancellationError()))
+                        return
+                    }
+
+                    let provider = providerBox.provider
+                    let progress = provider.loadFileRepresentation(forTypeIdentifier: typeID) { tempURL, error in
+                        let (observation, cancelledBeforeCopy) = exportState.withLock { state -> (NSKeyValueObservation?, Bool) in
+                            state.completed = true
+                            let obs = state.observation
+                            state.observation = nil
+                            return (obs, state.cancelled)
+                        }
+                        observation?.invalidate()
+
+                        if cancelledBeforeCopy {
+                            resumeOnce(with: .failure(CancellationError()))
+                            return
+                        }
+
+                        let result = copyFromTempURL(
+                            tempURL: tempURL,
+                            error: error,
+                            suggestedName: suggestedName,
+                            stagingDir: stagingDir
+                        )
+                        if exportState.withLock({ $0.cancelled }) {
+                            if case .success(let stagedURL) = result {
+                                try? FileManager.default.removeItem(at: stagedURL.deletingLastPathComponent())
+                            }
+                            resumeOnce(with: .failure(CancellationError()))
+                            return
+                        }
+                        resumeOnce(with: result)
+                    }
+
+                    let observation = progress.observe(\.fractionCompleted, options: [.new]) { observed, _ in
+                        let active = exportState.withLock { !$0.completed && !$0.cancelled }
+                        guard active else { return }
+                        onProgress(observed.fractionCompleted)
+                    }
+
+                    let (completedAlready, shouldCancelNow) = exportState.withLock { state -> (Bool, Bool) in
+                        if state.completed {
+                            return (true, false)
+                        }
+                        state.progress = progress
+                        state.observation = observation
+                        return (false, state.cancelled)
+                    }
+                    if completedAlready {
+                        observation.invalidate()
+                    } else if shouldCancelNow {
+                        progress.cancel()
+                    }
+                }
+            }
+        } onCancel: {
+            let progressToCancel = exportState.withLock { state -> Progress? in
+                state.cancelled = true
+                return state.progress
+            }
+            progressToCancel?.cancel()
+        }
     }
 
     nonisolated private static func copyFromTempURL(
@@ -178,42 +280,71 @@ private enum PhotoStagingHelper {
             return .failure(FileStoreError.unreadableFile(suggestedName))
         }
         let filename = buildFilename(suggestedName: suggestedName, tempURL: tempURL)
-        let destination = uniqueURL(in: stagingDir, filename: filename)
+        // Give each concurrent export its own subdirectory so identical suggestedNames never collide.
+        let itemDir = stagingDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let destination = itemDir.appendingPathComponent(filename)
         do {
+            try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: tempURL, to: destination)
             return .success(destination)
         } catch {
+            try? FileManager.default.removeItem(at: itemDir)
             return .failure(error)
         }
     }
 
-    private static func buildFilename(suggestedName: String, tempURL: URL) -> String {
-        let ext = tempURL.pathExtension.isEmpty ? "mov" : tempURL.pathExtension
-        let suggestedExt = (suggestedName as NSString).pathExtension
-        let rawName: String
-        if !suggestedExt.isEmpty && SupportedMediaFormat(fileExtension: suggestedExt) != nil {
-            rawName = suggestedName
-        } else {
-            rawName = "\(suggestedName).\(ext)"
+    nonisolated static func normalizedSuggestedName(_ raw: String?, fallbackIndex: Int) -> String {
+        guard let raw else { return "Video \(fallbackIndex)" }
+        let trimmed = raw
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedDots = String(trimmed.drop(while: { $0 == "." }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if strippedDots.isEmpty || strippedDots == "." || strippedDots == ".." {
+            return "Video \(fallbackIndex)"
         }
-        return LocalFileStore.sanitizeFilename(rawName)
+        return strippedDots
     }
 
-    private static func uniqueURL(in directory: URL, filename: String) -> URL {
-        let fm = FileManager.default
-        let first = directory.appendingPathComponent(filename)
-        if !fm.fileExists(atPath: first.path) {
-            return first
+    nonisolated static func inferredVideoFormat(suggestedName: String, typeIdentifier: String) -> SupportedMediaFormat {
+        let suggestedExt = (suggestedName as NSString).pathExtension
+        if !suggestedExt.isEmpty, let matched = SupportedMediaFormat(fileExtension: suggestedExt), matched.isVideo {
+            return matched
         }
-        let stem = first.deletingPathExtension().lastPathComponent
-        let ext = first.pathExtension
-        var counter = 2
-        while true {
-            let candidate = directory.appendingPathComponent("\(stem) \(counter).\(ext)")
-            if !fm.fileExists(atPath: candidate.path) {
-                return candidate
+        if let utType = UTType(typeIdentifier) {
+            if utType.conforms(to: .mpeg4Movie) {
+                return .mp4
             }
-            counter += 1
+            if utType.conforms(to: .quickTimeMovie) {
+                return .mov
+            }
         }
+        return .mov
+    }
+
+    nonisolated static func cleanFallbackTitle(from suggestedName: String) -> String {
+        let ext = (suggestedName as NSString).pathExtension
+        if !ext.isEmpty && SupportedMediaFormat(fileExtension: ext) != nil {
+            let stem = (suggestedName as NSString).deletingPathExtension
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stem.isEmpty {
+                return stem
+            }
+        }
+        return suggestedName
+    }
+
+    nonisolated static func buildFilename(suggestedName: String, tempURL: URL) -> String {
+        let ext = tempURL.pathExtension.isEmpty ? "mov" : tempURL.pathExtension
+        let safeSuggested = normalizedSuggestedName(suggestedName, fallbackIndex: 1)
+        let suggestedExt = (safeSuggested as NSString).pathExtension
+        let rawName: String
+        if !suggestedExt.isEmpty && SupportedMediaFormat(fileExtension: suggestedExt) != nil {
+            rawName = safeSuggested
+        } else {
+            rawName = "\(safeSuggested).\(ext)"
+        }
+        return LocalFileStore.sanitizeFilename(rawName)
     }
 }

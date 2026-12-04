@@ -25,8 +25,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.environment = env
 
         let cleanupCutoff = Date()
+        let fileStore = env.fileStore
         Task.detached(priority: .utility) {
             ImportCoordinator.cleanStalePhotoStagingDirectories(olderThan: cleanupCutoff)
+            (fileStore as? LocalFileStore)?.cleanStaleStagingFiles(olderThan: cleanupCutoff)
         }
 
         let root = RootTabBarController(environment: env)

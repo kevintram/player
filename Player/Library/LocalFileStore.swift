@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Synchronization
 
@@ -11,7 +12,7 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
     private let reservationMutex = Mutex<Void>(())
 
     private static let fingerprintWindowBytes = 64 * 1024
-    private static let copyChunkBytes = 256 * 1024
+    private static let copyChunkBytes = 2 * 1024 * 1024
 
     init(
         documentsURL: URL,
@@ -129,8 +130,12 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
     }
 
     func fingerprint(for url: URL) async throws -> String {
-        try await runOnIOQueue {
-            try self.computeFingerprintSync(for: url)
+        try await runOnIOQueue { isCancelled, registerCoordinator in
+            try self.computeFingerprintSync(
+                for: url,
+                isCancelled: isCancelled,
+                registerCoordinator: registerCoordinator
+            )
         }
     }
 
@@ -140,10 +145,64 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> String {
         let sanitized = Self.sanitizeFilename(preferredFilename)
-        return try await runOnIOQueue {
+        return try await runOnIOQueue { isCancelled, registerCoordinator in
             try self.copyIntoDocumentsSync(
                 from: sourceURL,
                 sanitizedFilename: sanitized,
+                isCancelled: isCancelled,
+                registerCoordinator: registerCoordinator,
+                onProgress: onProgress
+            )
+        }
+    }
+
+    func importFileIntoDocuments(
+        from sourceURL: URL,
+        preferredFilename: String,
+        moveIfPossible: Bool,
+        shouldImport: @escaping @Sendable (String) async -> Bool,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> FileImportDisposition {
+        let sanitized = Self.sanitizeFilename(preferredFilename)
+        if moveIfPossible {
+            let fingerprint = try await runOnIOQueue { isCancelled, _ in
+                if isCancelled() { throw CancellationError() }
+                do {
+                    return try self.hashFile(at: sourceURL)
+                } catch {
+                    throw self.classifyError(error, filename: sanitized)
+                }
+            }
+            try Task.checkCancellation()
+            guard await shouldImport(fingerprint) else {
+                return .duplicate(fingerprint: fingerprint)
+            }
+            try Task.checkCancellation()
+            let relativePath = try await runOnIOQueue { isCancelled, _ in
+                if isCancelled() { throw CancellationError() }
+                do {
+                    return try self.moveAtomicallyIntoDocuments(
+                        from: sourceURL,
+                        preferredFilename: sanitized,
+                        isCancelled: isCancelled
+                    )
+                } catch {
+                    throw self.classifyError(error, filename: sanitized)
+                }
+            }
+            onProgress(1.0)
+            return .imported(relativePath: relativePath, fingerprint: fingerprint)
+        }
+
+        let callerPriority = Task.currentPriority
+        return try await runOnIOQueue { isCancelled, registerCoordinator in
+            try self.coordinatedImportIntoDocumentsSync(
+                from: sourceURL,
+                sanitizedFilename: sanitized,
+                callerPriority: callerPriority,
+                isCancelled: isCancelled,
+                registerCoordinator: registerCoordinator,
+                shouldImport: shouldImport,
                 onProgress: onProgress
             )
         }
@@ -151,8 +210,12 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
 
     func moveIncomingToDocuments(from incomingURL: URL) async throws -> String {
         let sanitized = Self.sanitizeFilename(incomingURL.lastPathComponent)
-        return try await runOnIOQueue {
-            try self.moveIncomingToDocumentsSync(from: incomingURL, sanitizedFilename: sanitized)
+        return try await runOnIOQueue { isCancelled, _ in
+            try self.moveIncomingToDocumentsSync(
+                from: incomingURL,
+                sanitizedFilename: sanitized,
+                isCancelled: isCancelled
+            )
         }
     }
 
@@ -175,6 +238,33 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         let fm = FileManager.default
         if fm.fileExists(atPath: url.path) {
             try fm.removeItem(at: url)
+        }
+    }
+
+    /// Removes orphaned hidden staging files left behind by a crashed import or Share Extension run.
+    func cleanStaleStagingFiles(olderThan cutoff: Date = Date()) {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.creationDateKey, .contentModificationDateKey]
+        let keySet = Set(keys)
+
+        func sweep(directory: URL, prefix: String) {
+            guard let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys) else {
+                return
+            }
+            for url in entries where url.lastPathComponent.hasPrefix(prefix) {
+                let values = try? url.resourceValues(forKeys: keySet)
+                let timestamp = values?.contentModificationDate ?? values?.creationDate
+                if let timestamp, timestamp >= cutoff {
+                    continue
+                }
+                try? fm.removeItem(at: url)
+            }
+        }
+
+        sweep(directory: documentsURL, prefix: ".player-import-")
+        sweep(directory: fm.temporaryDirectory, prefix: "player-import-")
+        if let incomingDirectoryURL {
+            sweep(directory: incomingDirectoryURL, prefix: ".staging-")
         }
     }
 
@@ -212,22 +302,72 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
 
     // MARK: - Private I/O Helpers
 
-    private func runOnIOQueue<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try Task.checkCancellation()
-        return try await withCheckedThrowingContinuation { continuation in
-            ioQueue.async {
-                do {
-                    try Task.checkCancellation()
-                    let value = try work()
-                    continuation.resume(returning: value)
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
+    /// Wraps `NSFileCoordinator` for cross-thread `.cancel()` invocation (documented thread-safe by Foundation).
+    private final class CoordinatorCancelBox: @unchecked Sendable {
+        let coordinator: NSFileCoordinator
+        init(_ coordinator: NSFileCoordinator) {
+            self.coordinator = coordinator
+        }
+        func cancel() {
+            coordinator.cancel()
         }
     }
 
-    private func computeFingerprintSync(for url: URL) throws -> String {
+    private struct IOState {
+        var cancelled = false
+        var activeCoordinator: CoordinatorCancelBox?
+    }
+
+    private func runOnIOQueue<T: Sendable>(
+        _ work: @escaping @Sendable (
+            _ isCancelled: @Sendable () -> Bool,
+            _ registerCoordinator: @Sendable (CoordinatorCancelBox?) -> Void
+        ) throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let state = Mutex(IOState())
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                ioQueue.async {
+                    defer {
+                        state.withLock { $0.activeCoordinator = nil }
+                    }
+                    do {
+                        if state.withLock({ $0.cancelled }) {
+                            throw CancellationError()
+                        }
+                        let value = try work(
+                            { state.withLock { $0.cancelled } },
+                            { box in
+                                let shouldCancel = state.withLock { s -> Bool in
+                                    s.activeCoordinator = box
+                                    return s.cancelled
+                                }
+                                if shouldCancel {
+                                    box?.cancel()
+                                }
+                            }
+                        )
+                        continuation.resume(returning: value)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            let box = state.withLock { s -> CoordinatorCancelBox? in
+                s.cancelled = true
+                return s.activeCoordinator
+            }
+            box?.cancel()
+        }
+    }
+
+    private func computeFingerprintSync(
+        for url: URL,
+        isCancelled: @Sendable () -> Bool,
+        registerCoordinator: @Sendable (CoordinatorCancelBox?) -> Void
+    ) throws -> String {
         let filename = url.lastPathComponent
         let needsAccess = url.startAccessingSecurityScopedResource()
         defer {
@@ -240,12 +380,18 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         var result: Result<String, Error>?
 
         let coordinator = NSFileCoordinator(filePresenter: nil)
+        registerCoordinator(CoordinatorCancelBox(coordinator))
+        defer { registerCoordinator(nil) }
         coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
             result = Result {
-                try self.hashFile(at: coordinatedURL)
+                if isCancelled() { throw CancellationError() }
+                return try self.hashFile(at: coordinatedURL)
             }
         }
 
+        if isCancelled() {
+            throw CancellationError()
+        }
         if let coordinatorError {
             throw classifyError(coordinatorError, filename: filename)
         }
@@ -306,6 +452,8 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
     private func copyIntoDocumentsSync(
         from sourceURL: URL,
         sanitizedFilename: String,
+        isCancelled: @Sendable () -> Bool,
+        registerCoordinator: @Sendable (CoordinatorCancelBox?) -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
     ) throws -> String {
         let needsAccess = sourceURL.startAccessingSecurityScopedResource()
@@ -319,16 +467,22 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         var copyResult: Result<String, Error>?
 
         let coordinator = NSFileCoordinator(filePresenter: nil)
+        registerCoordinator(CoordinatorCancelBox(coordinator))
+        defer { registerCoordinator(nil) }
         coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinatorError) { coordinatedURL in
             copyResult = Result {
-                try self.stagedStreamCopy(
+                try self.cloneOrStreamCopy(
                     from: coordinatedURL,
                     sanitizedFilename: sanitizedFilename,
+                    isCancelled: isCancelled,
                     onProgress: onProgress
                 )
             }
         }
 
+        if isCancelled() {
+            throw CancellationError()
+        }
         if let coordinatorError {
             throw classifyError(coordinatorError, filename: sanitizedFilename)
         }
@@ -343,9 +497,148 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         }
     }
 
-    private func stagedStreamCopy(
+    private func coordinatedImportIntoDocumentsSync(
         from sourceURL: URL,
         sanitizedFilename: String,
+        callerPriority: TaskPriority,
+        isCancelled: @Sendable () -> Bool,
+        registerCoordinator: @Sendable (CoordinatorCancelBox?) -> Void,
+        shouldImport: @escaping @Sendable (String) async -> Bool,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) throws -> FileImportDisposition {
+        let needsAccess = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if needsAccess {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        var coordinatorError: NSError?
+        var importResult: Result<FileImportDisposition, Error>?
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        registerCoordinator(CoordinatorCancelBox(coordinator))
+        defer { registerCoordinator(nil) }
+        coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinatorError) { coordinatedURL in
+            importResult = Result {
+                if isCancelled() { throw CancellationError() }
+                let fingerprint = try self.hashFile(at: coordinatedURL)
+                if isCancelled() { throw CancellationError() }
+
+                // Bridge async dedupe check from the dedicated concurrent ioQueue (never the cooperative pool).
+                let sem = DispatchSemaphore(value: 0)
+                let decision = Mutex(false)
+                Task(priority: callerPriority) {
+                    let allowed = await shouldImport(fingerprint)
+                    decision.withLock { $0 = allowed }
+                    sem.signal()
+                }
+                sem.wait()
+
+                guard decision.withLock({ $0 }) else {
+                    return .duplicate(fingerprint: fingerprint)
+                }
+                if isCancelled() { throw CancellationError() }
+
+                let relativePath = try self.cloneOrStreamCopy(
+                    from: coordinatedURL,
+                    sanitizedFilename: sanitizedFilename,
+                    isCancelled: isCancelled,
+                    onProgress: onProgress
+                )
+                return .imported(relativePath: relativePath, fingerprint: fingerprint)
+            }
+        }
+
+        if isCancelled() {
+            throw CancellationError()
+        }
+        if let coordinatorError {
+            throw classifyError(coordinatorError, filename: sanitizedFilename)
+        }
+
+        switch importResult {
+        case .success(let disposition):
+            return disposition
+        case .failure(let error):
+            throw classifyError(error, filename: sanitizedFilename)
+        case .none:
+            throw FileStoreError.unreadableFile(sanitizedFilename)
+        }
+    }
+
+    private func cloneOrStreamCopy(
+        from sourceURL: URL,
+        sanitizedFilename: String,
+        isCancelled: @Sendable () -> Bool,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) throws -> String {
+        if isCancelled() { throw CancellationError() }
+        let fm = FileManager.default
+        let resolvedSource = sourceURL.resolvingSymlinksInPath()
+
+        let resourceValues = try? resolvedSource.resourceValues(forKeys: [.isRegularFileKey])
+        guard resourceValues?.isRegularFile == true else {
+            throw FileStoreError.unreadableFile(sanitizedFilename)
+        }
+
+        // Fast path: O(1) APFS copy-on-write clone into a hidden file directly inside Documents/
+        // (same volume guarantees atomic rename; LibrarySync skips hidden files).
+        // Falls back cleanly to 2 MB chunked streaming copy on cross-volume/non-APFS/sandboxed sources.
+        let cloneStagingURL = documentsURL.appendingPathComponent(".player-import-\(UUID().uuidString)")
+        let cloned: Bool = resolvedSource.withUnsafeFileSystemRepresentation { srcPtr in
+            guard let srcPtr else { return false }
+            return cloneStagingURL.withUnsafeFileSystemRepresentation { dstPtr in
+                guard let dstPtr else { return false }
+                return Darwin.clonefile(srcPtr, dstPtr, UInt32(CLONE_NOOWNERCOPY)) == 0
+            }
+        }
+        if cloned {
+            var movedToDocuments = false
+            defer {
+                if !movedToDocuments {
+                    try? fm.removeItem(at: cloneStagingURL)
+                }
+            }
+            if isCancelled() { throw CancellationError() }
+            normalizeClonedFileAttributes(at: cloneStagingURL)
+            let finalFilename = try moveAtomicallyIntoDocuments(
+                from: cloneStagingURL,
+                preferredFilename: sanitizedFilename,
+                isCancelled: isCancelled
+            )
+            movedToDocuments = true
+            onProgress(1.0)
+            return finalFilename
+        }
+
+        return try stagedStreamCopy(
+            from: resolvedSource,
+            sanitizedFilename: sanitizedFilename,
+            isCancelled: isCancelled,
+            onProgress: onProgress
+        )
+    }
+
+    private func normalizeClonedFileAttributes(at url: URL) {
+        // Clear inherited immutable/append flags, normalize read-only permissions, drop quarantine xattr,
+        // and apply standard background-playable data protection so locked playback & deletion always succeed.
+        url.withUnsafeFileSystemRepresentation { ptr in
+            guard let ptr else { return }
+            _ = chflags(ptr, 0)
+            _ = chmod(ptr, 0o644)
+            _ = removexattr(ptr, "com.apple.quarantine", 0)
+        }
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path
+        )
+    }
+
+    internal func stagedStreamCopy(
+        from sourceURL: URL,
+        sanitizedFilename: String,
+        isCancelled: @Sendable () -> Bool,
         onProgress: @escaping @Sendable (Double) -> Void
     ) throws -> String {
         let fm = FileManager.default
@@ -360,9 +653,14 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
             throw FileStoreError.notEnoughStorage
         }
 
-        // Copy to a staging file outside Documents/ so LibrarySync never sees a half-written file.
-        let stagingURL = fm.temporaryDirectory.appendingPathComponent("player-import-\(UUID().uuidString)")
-        guard fm.createFile(atPath: stagingURL.path, contents: nil) else {
+        // Write to a hidden staging file inside Documents/ so LibrarySync (.skipsHiddenFiles) never sees
+        // a half-written file and the final rename into place is always same-volume atomic.
+        let stagingURL = documentsURL.appendingPathComponent(".player-import-\(UUID().uuidString)")
+        guard fm.createFile(
+            atPath: stagingURL.path,
+            contents: nil,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        ) else {
             throw FileStoreError.unreadableFile(sanitizedFilename)
         }
 
@@ -378,14 +676,19 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
             var copiedBytes: Int64 = 0
             onProgress(0)
 
-            while true {
-                guard let chunk = try reader.read(upToCount: Self.copyChunkBytes), !chunk.isEmpty else {
-                    break
-                }
-                try writer.write(contentsOf: chunk)
-                copiedBytes += Int64(chunk.count)
-                if totalBytes > 0 {
-                    onProgress(min(Double(copiedBytes) / Double(totalBytes), 0.99))
+            var done = false
+            while !done {
+                try autoreleasepool {
+                    if isCancelled() { throw CancellationError() }
+                    guard let chunk = try reader.read(upToCount: Self.copyChunkBytes), !chunk.isEmpty else {
+                        done = true
+                        return
+                    }
+                    try writer.write(contentsOf: chunk)
+                    copiedBytes += Int64(chunk.count)
+                    if totalBytes > 0 {
+                        onProgress(min(Double(copiedBytes) / Double(totalBytes), 0.99))
+                    }
                 }
             }
             try writer.close()
@@ -394,29 +697,87 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
             throw error
         }
 
-        let finalFilename = try moveAtomicallyIntoDocuments(from: stagingURL, preferredFilename: sanitizedFilename)
+        if isCancelled() { throw CancellationError() }
+        let finalFilename = try moveAtomicallyIntoDocuments(
+            from: stagingURL,
+            preferredFilename: sanitizedFilename,
+            isCancelled: isCancelled
+        )
         movedToDocuments = true
         onProgress(1.0)
         return finalFilename
     }
 
-    private func moveIncomingToDocumentsSync(from incomingURL: URL, sanitizedFilename: String) throws -> String {
+    private func moveIncomingToDocumentsSync(
+        from incomingURL: URL,
+        sanitizedFilename: String,
+        isCancelled: @Sendable () -> Bool
+    ) throws -> String {
         do {
-            return try moveAtomicallyIntoDocuments(from: incomingURL, preferredFilename: sanitizedFilename)
+            return try moveAtomicallyIntoDocuments(
+                from: incomingURL,
+                preferredFilename: sanitizedFilename,
+                isCancelled: isCancelled
+            )
         } catch {
             throw classifyError(error, filename: sanitizedFilename)
         }
     }
 
-    private func moveAtomicallyIntoDocuments(from sourceURL: URL, preferredFilename: String) throws -> String {
-        try reservationMutex.withLock { _ in
+    private func moveAtomicallyIntoDocuments(
+        from sourceURL: URL,
+        preferredFilename: String,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) throws -> String {
+        enum MoveAttempt {
+            case moved(String)
+            case crossDevice
+        }
+
+        let firstTry: MoveAttempt = try reservationMutex.withLock { _ in
+            try moveSameVolumeWithUniqueName(from: sourceURL, preferredFilename: preferredFilename)
+        }
+
+        switch firstTry {
+        case .moved(let filename):
+            return filename
+        case .crossDevice:
+            // Copy outside reservationMutex into a hidden staging file inside Documents/ first
+            // so visible Documents/ never exposes a half-written file and collision retries stay atomic.
+            if isCancelled() { throw CancellationError() }
+            let fm = FileManager.default
+            let stagingURL = documentsURL.appendingPathComponent(".player-import-\(UUID().uuidString)")
+            var movedStaging = false
+            defer {
+                if !movedStaging {
+                    try? fm.removeItem(at: stagingURL)
+                }
+            }
+            try fm.copyItem(at: sourceURL, to: stagingURL)
+            if isCancelled() { throw CancellationError() }
+            normalizeClonedFileAttributes(at: stagingURL)
+
+            let finalName: String = try reservationMutex.withLock { _ in
+                switch try moveSameVolumeWithUniqueName(from: stagingURL, preferredFilename: preferredFilename) {
+                case .moved(let name):
+                    return name
+                case .crossDevice:
+                    throw FileStoreError.unreadableFile(preferredFilename)
+                }
+            }
+            movedStaging = true
+            try? fm.removeItem(at: sourceURL)
+            return finalName
+        }
+
+        func moveSameVolumeWithUniqueName(from src: URL, preferredFilename: String) throws -> MoveAttempt {
             let fm = FileManager.default
             let baseURL = documentsURL.appendingPathComponent(preferredFilename)
             let stem = baseURL.deletingPathExtension().lastPathComponent
             let ext = baseURL.pathExtension
 
             var attempt = 1
-            while true {
+            while attempt <= 1000 {
                 let candidateName: String
                 if attempt == 1 {
                     candidateName = preferredFilename
@@ -426,17 +787,16 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
                 let destinationURL = documentsURL.appendingPathComponent(candidateName)
 
                 do {
-                    try fm.moveItem(at: sourceURL, to: destinationURL)
-                    return candidateName
+                    try fm.moveItem(at: src, to: destinationURL)
+                    return .moved(candidateName)
                 } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
                     attempt += 1
                     continue
                 } catch let error as NSError where isCrossDeviceError(error) {
-                    try fm.copyItem(at: sourceURL, to: destinationURL)
-                    try fm.removeItem(at: sourceURL)
-                    return candidateName
+                    return .crossDevice
                 }
             }
+            throw FileStoreError.unreadableFile(preferredFilename)
         }
     }
 

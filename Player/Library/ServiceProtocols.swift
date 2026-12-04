@@ -58,6 +58,11 @@ enum FileStoreError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+enum FileImportDisposition: Equatable, Sendable {
+    case imported(relativePath: String, fingerprint: String)
+    case duplicate(fingerprint: String)
+}
+
 protocol FileStoreProtocol: Sendable {
     var documentsURL: URL { get }
     var artworkDirectoryURL: URL { get }
@@ -71,6 +76,13 @@ protocol FileStoreProtocol: Sendable {
         preferredFilename: String,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> String
+    func importFileIntoDocuments(
+        from sourceURL: URL,
+        preferredFilename: String,
+        moveIfPossible: Bool,
+        shouldImport: @escaping @Sendable (String) async -> Bool,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> FileImportDisposition
     func moveIncomingToDocuments(from incomingURL: URL) async throws -> String
     func deleteIncomingFile(at incomingURL: URL) throws
     func deleteFile(atRelativePath relativePath: String) throws
@@ -79,4 +91,25 @@ protocol FileStoreProtocol: Sendable {
     func deleteArtwork(filename: String) throws
     func artworkURL(for filename: String) -> URL
     func mediaURL(forRelativePath relativePath: String) -> URL
+}
+
+extension FileStoreProtocol {
+    func importFileIntoDocuments(
+        from sourceURL: URL,
+        preferredFilename: String,
+        moveIfPossible: Bool,
+        shouldImport: @escaping @Sendable (String) async -> Bool,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> FileImportDisposition {
+        let fp = try await fingerprint(for: sourceURL)
+        guard await shouldImport(fp) else {
+            return .duplicate(fingerprint: fp)
+        }
+        let relativePath = try await copyIntoDocuments(
+            from: sourceURL,
+            preferredFilename: preferredFilename,
+            onProgress: onProgress
+        )
+        return .imported(relativePath: relativePath, fingerprint: fp)
+    }
 }

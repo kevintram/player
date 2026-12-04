@@ -1,3 +1,4 @@
+import Synchronization
 import UIKit
 import UniformTypeIdentifiers
 
@@ -7,6 +8,7 @@ final class ShareViewController: UIViewController {
     private let statusIconView = UIImageView()
     private let statusLabel = UILabel()
     private var hasStartedImport = false
+    private var importTask: Task<Void, Never>?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -19,8 +21,16 @@ final class ShareViewController: UIViewController {
         super.viewDidAppear(animated)
         guard !hasStartedImport else { return }
         hasStartedImport = true
-        Task { @MainActor [weak self] in
+        importTask = Task { @MainActor [weak self] in
             await self?.processSharedItems()
+        }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if isBeingDismissed {
+            importTask?.cancel()
+            importTask = nil
         }
     }
 
@@ -92,13 +102,8 @@ final class ShareViewController: UIViewController {
         let extensionItems = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         let providers = extensionItems.flatMap { $0.attachments ?? [] }
 
-        var copiedCount = 0
-        for provider in providers {
-            if await ShareFileCopier.copyAttachment(provider, into: incomingDir) {
-                copiedCount += 1
-            }
-        }
-
+        let copiedCount = await ShareFileCopier.copyAttachments(providers, into: incomingDir, maxConcurrent: 2)
+        guard !Task.isCancelled else { return }
         finish(copiedCount: copiedCount)
     }
 
@@ -123,28 +128,100 @@ final class ShareViewController: UIViewController {
     }
 }
 
+/// Holds non-Sendable `NSItemProvider` attachments on `@MainActor` so bounded worker tasks can dequeue them safely.
+@MainActor
+private final class ShareProviderQueue {
+    private var providers: [NSItemProvider]
+    private var nextIndex = 0
+
+    init(_ providers: [NSItemProvider]) {
+        self.providers = providers
+    }
+
+    func next() -> NSItemProvider? {
+        guard nextIndex < providers.count else { return nil }
+        let provider = providers[nextIndex]
+        nextIndex += 1
+        return provider
+    }
+}
+
 /// Non-isolated file staging helper so XPC callbacks never assert `@MainActor`.
 private enum ShareFileCopier {
+    private static let moveLock = Mutex<Void>(())
+
+    @MainActor
+    static func copyAttachments(_ providers: [NSItemProvider], into incomingDir: URL, maxConcurrent: Int) async -> Int {
+        guard !providers.isEmpty else { return 0 }
+        let queue = ShareProviderQueue(providers)
+        let workerCount = min(max(1, maxConcurrent), providers.count)
+
+        return await withTaskGroup(of: Int.self) { group in
+            for _ in 0..<workerCount {
+                group.addTask {
+                    await drainQueue(queue, into: incomingDir)
+                }
+            }
+
+            var total = 0
+            for await count in group {
+                total += count
+            }
+            return total
+        }
+    }
+
+    @MainActor
+    private static func drainQueue(_ queue: ShareProviderQueue, into incomingDir: URL) async -> Int {
+        var localCount = 0
+        while let provider = queue.next() {
+            if await copyAttachment(provider, into: incomingDir) {
+                localCount += 1
+            }
+        }
+        return localCount
+    }
+
     @MainActor
     static func copyAttachment(_ provider: NSItemProvider, into incomingDir: URL) async -> Bool {
         let suggestedName = provider.suggestedName
 
         if let mediaType = preferredMediaTypeIdentifier(for: provider) {
             return await withCheckedContinuation { continuation in
+                let resumed = Mutex(false)
+                func resumeOnce(_ value: Bool) {
+                    if resumed.withLock({ flag in
+                        guard !flag else { return false }
+                        flag = true
+                        return true
+                    }) {
+                        continuation.resume(returning: value)
+                    }
+                }
                 provider.loadFileRepresentation(forTypeIdentifier: mediaType) { tempURL, _ in
                     guard let tempURL else {
-                        continuation.resume(returning: false)
+                        resumeOnce(false)
                         return
                     }
                     let filename = buildFilename(tempURL: tempURL, suggestedName: suggestedName)
                     let ok = atomicStageAndMove(from: tempURL, filename: filename, into: incomingDir)
-                    continuation.resume(returning: ok)
+                    resumeOnce(ok)
                 }
             }
         }
 
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             return await withCheckedContinuation { continuation in
+                let resumed = Mutex(false)
+                func resumeOnce(_ value: Bool) {
+                    if resumed.withLock({ flag in
+                        guard !flag else { return false }
+                        flag = true
+                        return true
+                    }) {
+                        continuation.resume(returning: value)
+                    }
+                }
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                     let resolvedURL: URL?
                     if let url = item as? URL {
@@ -156,7 +233,7 @@ private enum ShareFileCopier {
                     }
 
                     guard let fileURL = resolvedURL, fileURL.isFileURL else {
-                        continuation.resume(returning: false)
+                        resumeOnce(false)
                         return
                     }
 
@@ -169,7 +246,7 @@ private enum ShareFileCopier {
 
                     let filename = buildFilename(tempURL: fileURL, suggestedName: suggestedName)
                     let ok = atomicStageAndMove(from: fileURL, filename: filename, into: incomingDir)
-                    continuation.resume(returning: ok)
+                    resumeOnce(ok)
                 }
             }
         }
@@ -197,30 +274,32 @@ private enum ShareFileCopier {
             return false
         }
 
-        let base = incomingDir.appendingPathComponent(filename)
-        let stem = base.deletingPathExtension().lastPathComponent
-        let ext = base.pathExtension
+        return moveLock.withLock { _ in
+            let base = incomingDir.appendingPathComponent(filename)
+            let stem = base.deletingPathExtension().lastPathComponent
+            let ext = base.pathExtension
 
-        var attempt = 1
-        while attempt <= 1000 {
-            let candidateName = attempt == 1
-                ? filename
-                : (ext.isEmpty ? "\(stem) \(attempt)" : "\(stem) \(attempt).\(ext)")
-            let destination = incomingDir.appendingPathComponent(candidateName)
-            do {
-                try fm.moveItem(at: stagingURL, to: destination)
-                return true
-            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
-                attempt += 1
-                continue
-            } catch {
-                try? fm.removeItem(at: stagingURL)
-                return false
+            var attempt = 1
+            while attempt <= 1000 {
+                let candidateName = attempt == 1
+                    ? filename
+                    : (ext.isEmpty ? "\(stem) \(attempt)" : "\(stem) \(attempt).\(ext)")
+                let destination = incomingDir.appendingPathComponent(candidateName)
+                do {
+                    try fm.moveItem(at: stagingURL, to: destination)
+                    return true
+                } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
+                    attempt += 1
+                    continue
+                } catch {
+                    try? fm.removeItem(at: stagingURL)
+                    return false
+                }
             }
-        }
 
-        try? fm.removeItem(at: stagingURL)
-        return false
+            try? fm.removeItem(at: stagingURL)
+            return false
+        }
     }
 
     private static func buildFilename(tempURL: URL, suggestedName: String?) -> String {

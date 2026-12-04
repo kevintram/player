@@ -295,6 +295,7 @@ actor LibraryDataActor {
         relativePath: String,
         fingerprint: String,
         title: String,
+        format: String? = nil,
         isVideo: Bool,
         duration: Double,
         artworkFile: String?
@@ -304,6 +305,9 @@ actor LibraryDataActor {
             item.relativePath = relativePath
             item.fingerprint = fingerprint
             item.title = title
+            if let format {
+                item.format = format
+            }
             item.isVideo = isVideo
             item.duration = duration.isFinite ? max(0, duration) : 0
             item.artworkFile = artworkFile

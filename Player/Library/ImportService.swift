@@ -77,7 +77,18 @@ struct ActiveImportSnapshot: Sendable {
     let fingerprints: Set<String>
 }
 
+struct DeferredImportSource: Sendable {
+    let suggestedFilename: String
+    let format: SupportedMediaFormat
+    let fallbackTitle: String
+    /// Exports/stages a caller-owned local file URL. ImportService atomically moves it into `Documents/`
+    /// or deletes it on duplicate, failure, or cancellation.
+    let prepareFile: @Sendable (_ onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL
+}
+
 actor ImportService {
+    static let defaultMaxConcurrentImports = 3
+
     private let fileStore: any FileStoreProtocol
     private let mediaInspector: any MediaInspectorProtocol
     private let clock: any ClockProtocol
@@ -86,6 +97,7 @@ actor ImportService {
     private let onImportProgress: @Sendable (UUID, Double?) -> Void
     private let structuralNotifyInterval: Duration
     private let progressMinInterval: Duration
+    private let maxConcurrentImports: Int
 
     private var activeItemIDs = Set<UUID>()
     private var inFlightRelativePaths = Set<String>()
@@ -103,7 +115,8 @@ actor ImportService {
         onLibraryChanged: @escaping @Sendable () -> Void = {},
         onImportProgress: @escaping @Sendable (UUID, Double?) -> Void = { _, _ in },
         structuralNotifyInterval: Duration = .milliseconds(150),
-        progressMinInterval: Duration = .milliseconds(66)
+        progressMinInterval: Duration = .milliseconds(66),
+        maxConcurrentImports: Int = ImportService.defaultMaxConcurrentImports
     ) {
         self.dataActor = dataActor
         self.fileStore = fileStore
@@ -113,6 +126,7 @@ actor ImportService {
         self.onImportProgress = onImportProgress
         self.structuralNotifyInterval = structuralNotifyInterval
         self.progressMinInterval = progressMinInterval
+        self.maxConcurrentImports = max(1, maxConcurrentImports)
     }
 
     init(
@@ -123,7 +137,8 @@ actor ImportService {
         onLibraryChanged: @escaping @Sendable () -> Void = {},
         onImportProgress: @escaping @Sendable (UUID, Double?) -> Void = { _, _ in },
         structuralNotifyInterval: Duration = .milliseconds(150),
-        progressMinInterval: Duration = .milliseconds(66)
+        progressMinInterval: Duration = .milliseconds(66),
+        maxConcurrentImports: Int = ImportService.defaultMaxConcurrentImports
     ) {
         self.init(
             dataActor: LibraryDataActor(modelContainer: modelContainer),
@@ -133,7 +148,8 @@ actor ImportService {
             onLibraryChanged: onLibraryChanged,
             onImportProgress: onImportProgress,
             structuralNotifyInterval: structuralNotifyInterval,
-            progressMinInterval: progressMinInterval
+            progressMinInterval: progressMinInterval,
+            maxConcurrentImports: maxConcurrentImports
         )
     }
 
@@ -184,221 +200,425 @@ actor ImportService {
         )
     }
 
+    private enum ImportPayload: Sendable {
+        case direct(URL)
+        case deferred(@Sendable (_ onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL)
+    }
+
+    private struct QueuedItem: Sendable {
+        let originalIndex: Int
+        let id: UUID
+        let filename: String
+        let format: SupportedMediaFormat
+        let fallbackTitle: String
+        let payload: ImportPayload
+    }
+
+    private enum ItemOutcome: Sendable {
+        case imported(UUID)
+        case duplicate
+        case failed(ImportFailure)
+        case cancelled
+    }
+
     func importFiles(urls: [URL]) async -> ImportBatchResult {
         guard !urls.isEmpty else {
             return ImportBatchResult(importedIDs: [], skippedDuplicates: 0, failures: [])
         }
         return await PerformanceSignposts.measureAsync(PerformanceSignposts.batchImport) {
-            await performImportFiles(urls: urls)
+            var initialFailures: [(Int, ImportFailure)] = []
+            var queued: [QueuedItem] = []
+            for (index, url) in urls.enumerated() {
+                let filename = url.lastPathComponent
+                guard let format = SupportedMediaFormat(url: url) else {
+                    initialFailures.append((
+                        index,
+                        ImportFailure(
+                            filename: filename,
+                            reason: .unsupportedFormat(url.pathExtension.uppercased())
+                        )
+                    ))
+                    continue
+                }
+                queued.append(
+                    QueuedItem(
+                        originalIndex: index,
+                        id: UUID(),
+                        filename: filename,
+                        format: format,
+                        fallbackTitle: Self.fallbackTitle(for: url),
+                        payload: .direct(url)
+                    )
+                )
+            }
+            return await performBatchImport(
+                queued: queued,
+                totalCount: urls.count,
+                initialFailures: initialFailures
+            )
         }
     }
 
-    private func performImportFiles(urls: [URL]) async -> ImportBatchResult {
-        var importedIDs: [UUID] = []
-        var skippedDuplicates = 0
-        var failures: [ImportFailure] = []
-
-        struct QueuedFile {
-            let id: UUID
-            let url: URL
-            let format: SupportedMediaFormat
-            let fallbackTitle: String
+    func importDeferredSources(_ sources: [DeferredImportSource]) async -> ImportBatchResult {
+        guard !sources.isEmpty else {
+            return ImportBatchResult(importedIDs: [], skippedDuplicates: 0, failures: [])
         }
-
-        var queued: [QueuedFile] = []
-        var seeds: [PlaceholderSeed] = []
-        let baseDate = clock.now()
-
-        // First validate types and insert placeholders in a single batched transaction so picked files appear immediately.
-        for (index, url) in urls.enumerated() {
-            let filename = url.lastPathComponent
-            guard let format = SupportedMediaFormat(url: url) else {
-                failures.append(
-                    ImportFailure(
-                        filename: filename,
-                        reason: .unsupportedFormat(url.pathExtension.uppercased())
-                    )
+        return await PerformanceSignposts.measureAsync(PerformanceSignposts.batchImport) {
+            let queued = sources.enumerated().map { index, source in
+                QueuedItem(
+                    originalIndex: index,
+                    id: UUID(),
+                    filename: source.suggestedFilename,
+                    format: source.format,
+                    fallbackTitle: source.fallbackTitle,
+                    payload: .deferred(source.prepareFile)
                 )
-                continue
             }
+            return await performBatchImport(
+                queued: queued,
+                totalCount: sources.count,
+                initialFailures: []
+            )
+        }
+    }
 
-            let id = UUID()
-            let fallbackTitle = Self.fallbackTitle(for: url)
-            let timestamp = baseDate.addingTimeInterval(Double(urls.count - index) * 0.001)
-            let initialState: ImportState = queued.isEmpty ? .importing(0) : .waiting
+    private func performBatchImport(
+        queued: [QueuedItem],
+        totalCount: Int,
+        initialFailures: [(Int, ImportFailure)]
+    ) async -> ImportBatchResult {
+        if Task.isCancelled {
+            return ImportBatchResult(
+                importedIDs: [],
+                skippedDuplicates: 0,
+                failures: initialFailures.sorted { $0.0 < $1.0 }.map(\.1)
+            )
+        }
+        var outcomes: [(Int, ItemOutcome)] = initialFailures.map { ($0.0, .failed($0.1)) }
+        var remainingQueue = queued
 
-            seeds.append(
+        if !remainingQueue.isEmpty {
+            let baseDate = clock.now()
+            let initialActiveCount = min(remainingQueue.count, maxConcurrentImports)
+            let seeds = remainingQueue.enumerated().map { idx, entry in
                 PlaceholderSeed(
-                    id: id,
+                    id: entry.id,
                     relativePath: "",
                     fingerprint: "",
-                    title: fallbackTitle,
-                    format: format.displayLabel,
-                    isVideo: format.isVideo,
-                    dateAdded: timestamp,
-                    importState: initialState
+                    title: entry.fallbackTitle,
+                    format: entry.format.displayLabel,
+                    isVideo: entry.format.isVideo,
+                    dateAdded: baseDate.addingTimeInterval(Double(totalCount - entry.originalIndex) * 0.001),
+                    importState: idx < initialActiveCount ? .importing(0) : .waiting
                 )
-            )
-            queued.append(QueuedFile(id: id, url: url, format: format, fallbackTitle: fallbackTitle))
-        }
+            }
 
-        if !seeds.isEmpty {
             // Register active IDs before suspending so a concurrent LibrarySync never purges the batch as orphans.
-            for entry in queued {
+            for entry in remainingQueue {
                 activeItemIDs.insert(entry.id)
             }
             do {
                 try await dataActor.insertPlaceholders(seeds)
                 notifyStructureImmediately()
             } catch {
-                for entry in queued {
+                for entry in remainingQueue {
                     activeItemIDs.remove(entry.id)
-                    failures.append(ImportFailure(filename: entry.url.lastPathComponent, reason: ImportFailureReason.from(error)))
+                    outcomes.append((
+                        entry.originalIndex,
+                        .failed(ImportFailure(filename: entry.filename, reason: ImportFailureReason.from(error)))
+                    ))
                 }
-                queued.removeAll()
+                remainingQueue.removeAll()
             }
         }
 
-        var knownFingerprints = Set<String>()
+        if !remainingQueue.isEmpty {
+            let concurrency = min(maxConcurrentImports, remainingQueue.count)
+            var nextIndex = 0
+            let queueSnapshot = remainingQueue
 
-        func cancelRemaining(from startIndex: Int) async {
-            let remainingIDs = queued[startIndex...].map(\.id)
-            for id in remainingIDs {
-                activeItemIDs.remove(id)
-                onImportProgress(id, nil)
-            }
-            try? await dataActor.deleteItems(ids: remainingIDs)
-            hasUnnotifiedStructuralChanges = true
-        }
-
-        for (index, entry) in queued.enumerated() {
-            if Task.isCancelled {
-                await cancelRemaining(from: index)
-                break
-            }
-
-            let filename = entry.url.lastPathComponent
-            onImportProgress(entry.id, 0)
-
-            let fingerprint: String
-            do {
-                fingerprint = try await fileStore.fingerprint(for: entry.url)
-            } catch is CancellationError {
-                await cancelRemaining(from: index)
-                break
-            } catch {
-                activeItemIDs.remove(entry.id)
-                onImportProgress(entry.id, nil)
-                try? await dataActor.deleteItem(id: entry.id)
-                notifyStructureThrottled()
-                failures.append(ImportFailure(filename: filename, reason: ImportFailureReason.from(error)))
-                continue
-            }
-
-            // Re-check persisted fingerprints via an indexed O(log N) lookup so concurrent batches never duplicate.
-            var isDuplicate = knownFingerprints.contains(fingerprint) || inFlightFingerprints.contains(fingerprint)
-            if !isDuplicate, (try? await dataActor.containsReadyFingerprint(fingerprint)) == true {
-                knownFingerprints.insert(fingerprint)
-                isDuplicate = true
-            }
-
-            if isDuplicate {
-                activeItemIDs.remove(entry.id)
-                onImportProgress(entry.id, nil)
-                try? await dataActor.deleteItem(id: entry.id)
-                notifyStructureThrottled()
-                skippedDuplicates += 1
-                continue
-            }
-
-            inFlightFingerprints.insert(fingerprint)
-
-            let relativePath: String
-            do {
-                relativePath = try await copyWithThrottledProgress(
-                    itemID: entry.id,
-                    sourceURL: entry.url,
-                    preferredFilename: filename
-                )
-            } catch is CancellationError {
-                inFlightFingerprints.remove(fingerprint)
-                await cancelRemaining(from: index)
-                break
-            } catch {
-                inFlightFingerprints.remove(fingerprint)
-                activeItemIDs.remove(entry.id)
-                onImportProgress(entry.id, nil)
-                try? await dataActor.deleteItem(id: entry.id)
-                notifyStructureThrottled()
-                failures.append(ImportFailure(filename: filename, reason: ImportFailureReason.from(error)))
-                continue
-            }
-
-            inFlightRelativePaths.insert(relativePath)
-
-            let copiedURL = fileStore.mediaURL(forRelativePath: relativePath)
-            let metadata: MediaMetadata
-            do {
-                metadata = try await mediaInspector.inspect(url: copiedURL)
-            } catch is CancellationError {
-                try? fileStore.deleteFile(atRelativePath: relativePath)
-                inFlightRelativePaths.remove(relativePath)
-                inFlightFingerprints.remove(fingerprint)
-                await cancelRemaining(from: index)
-                break
-            } catch {
-                try? fileStore.deleteFile(atRelativePath: relativePath)
-                inFlightRelativePaths.remove(relativePath)
-                inFlightFingerprints.remove(fingerprint)
-                activeItemIDs.remove(entry.id)
-                onImportProgress(entry.id, nil)
-                try? await dataActor.deleteItem(id: entry.id)
-                notifyStructureThrottled()
-                failures.append(ImportFailure(filename: filename, reason: ImportFailureReason.from(error)))
-                continue
-            }
-
-            let artworkFilename = saveArtworkIfPresent(metadata.artworkData, itemID: entry.id)
-
-            do {
-                try await dataActor.finalizeImport(
-                    id: entry.id,
-                    relativePath: relativePath,
-                    fingerprint: fingerprint,
-                    title: metadata.title ?? entry.fallbackTitle,
-                    isVideo: metadata.isVideo,
-                    duration: metadata.duration,
-                    artworkFile: artworkFilename
-                )
-                knownFingerprints.insert(fingerprint)
-                inFlightRelativePaths.remove(relativePath)
-                inFlightFingerprints.remove(fingerprint)
-                activeItemIDs.remove(entry.id)
-                onImportProgress(entry.id, nil)
-                importedIDs.append(entry.id)
-                notifyStructureThrottled()
-            } catch {
-                try? fileStore.deleteFile(atRelativePath: relativePath)
-                if let artworkFilename {
-                    try? fileStore.deleteArtwork(filename: artworkFilename)
+            await withTaskGroup(of: (Int, ItemOutcome).self) { group in
+                while nextIndex < concurrency && !Task.isCancelled {
+                    let entry = queueSnapshot[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        let outcome = await self.processQueuedItem(entry)
+                        return (entry.originalIndex, outcome)
+                    }
                 }
-                inFlightRelativePaths.remove(relativePath)
-                inFlightFingerprints.remove(fingerprint)
-                activeItemIDs.remove(entry.id)
-                onImportProgress(entry.id, nil)
-                try? await dataActor.deleteItem(id: entry.id)
-                notifyStructureThrottled()
-                failures.append(ImportFailure(filename: filename, reason: .unreadableFile))
+
+                while let completed = await group.next() {
+                    outcomes.append(completed)
+                    if !Task.isCancelled && nextIndex < queueSnapshot.count {
+                        let entry = queueSnapshot[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            let outcome = await self.processQueuedItem(entry)
+                            return (entry.originalIndex, outcome)
+                        }
+                    }
+                }
+            }
+
+            // Clean up any placeholders that were never started due to cancellation.
+            if nextIndex < queueSnapshot.count {
+                let unstartedIDs = queueSnapshot[nextIndex...].map(\.id)
+                for id in unstartedIDs {
+                    activeItemIDs.remove(id)
+                    onImportProgress(id, nil)
+                }
+                try? await dataActor.deleteItems(ids: unstartedIDs)
+                hasUnnotifiedStructuralChanges = true
             }
         }
 
         flushStructuralNotification()
+
+        outcomes.sort { $0.0 < $1.0 }
+        var importedIDs: [UUID] = []
+        var skippedDuplicates = 0
+        var failures: [ImportFailure] = []
+        for (_, outcome) in outcomes {
+            switch outcome {
+            case .imported(let id):
+                importedIDs.append(id)
+            case .duplicate:
+                skippedDuplicates += 1
+            case .failed(let failure):
+                failures.append(failure)
+            case .cancelled:
+                break
+            }
+        }
 
         return ImportBatchResult(
             importedIDs: importedIDs,
             skippedDuplicates: skippedDuplicates,
             failures: failures
         )
+    }
+
+    private func reserveFingerprint(_ fingerprint: String) async -> Bool {
+        if inFlightFingerprints.contains(fingerprint) {
+            return false
+        }
+        inFlightFingerprints.insert(fingerprint)
+        if (try? await dataActor.containsReadyFingerprint(fingerprint)) == true {
+            inFlightFingerprints.remove(fingerprint)
+            return false
+        }
+        return true
+    }
+
+    private func registerInFlightRelativePath(_ relativePath: String) {
+        inFlightRelativePaths.insert(relativePath)
+    }
+
+    private func markItemFinalized(id: UUID, relativePath: String, fingerprint: String) {
+        inFlightRelativePaths.remove(relativePath)
+        inFlightFingerprints.remove(fingerprint)
+        activeItemIDs.remove(id)
+        onImportProgress(id, nil)
+        notifyStructureThrottled()
+    }
+
+    private func markItemRemoved(
+        id: UUID,
+        relativePath: String?,
+        fingerprint: String?,
+        cancelled: Bool
+    ) {
+        if let relativePath {
+            inFlightRelativePaths.remove(relativePath)
+        }
+        if let fingerprint {
+            inFlightFingerprints.remove(fingerprint)
+        }
+        activeItemIDs.remove(id)
+        onImportProgress(id, nil)
+        if cancelled {
+            hasUnnotifiedStructuralChanges = true
+        } else {
+            notifyStructureThrottled()
+        }
+    }
+
+    private nonisolated func makeProgressThrottler(itemID: UUID) -> @Sendable (Double) -> Void {
+        struct ProgressThrottle {
+            // Caller already emitted initial 0.0 progress before starting the item.
+            var lastProgress: Double = 0
+            var lastEmitted: ContinuousClock.Instant?
+        }
+        let throttle = Mutex(ProgressThrottle())
+        let emitProgress = self.onImportProgress
+        let minInterval = self.progressMinInterval
+
+        return { progress in
+            let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
+            let shouldEmit = throttle.withLock { state -> Bool in
+                guard clamped > state.lastProgress else { return false }
+                let now = ContinuousClock.now
+                let isCompletion = clamped >= 1.0
+                let movedEnough = clamped - state.lastProgress >= 0.005
+                let timeElapsed = state.lastEmitted.map { $0.duration(to: now) >= minInterval } ?? true
+                guard isCompletion || (movedEnough && timeElapsed) else { return false }
+                state.lastProgress = clamped
+                state.lastEmitted = now
+                return true
+            }
+            if shouldEmit {
+                emitProgress(itemID, clamped)
+            }
+        }
+    }
+
+    private nonisolated func processQueuedItem(_ entry: QueuedItem) async -> ItemOutcome {
+        if Task.isCancelled {
+            try? await dataActor.deleteItem(id: entry.id)
+            await markItemRemoved(id: entry.id, relativePath: nil, fingerprint: nil, cancelled: true)
+            return .cancelled
+        }
+
+        onImportProgress(entry.id, 0)
+        let throttledProgress = makeProgressThrottler(itemID: entry.id)
+
+        let sourceURL: URL
+        let preferredFilename: String
+        let isDeferredTempFile: Bool
+        var resolvedFormat = entry.format
+        var resolvedFallbackTitle = entry.fallbackTitle
+
+        switch entry.payload {
+        case .direct(let url):
+            sourceURL = url
+            preferredFilename = url.lastPathComponent
+            isDeferredTempFile = false
+
+        case .deferred(let prepareFile):
+            isDeferredTempFile = true
+            do {
+                let stagedURL = try await prepareFile { fraction in
+                    // Reserve 0.0...0.95 for deferred export (e.g. Photos/iCloud), 1.0 on atomic move.
+                    let scaled = fraction.isFinite ? min(max(fraction, 0), 1) * 0.95 : 0
+                    throttledProgress(scaled)
+                }
+                guard let actualFormat = SupportedMediaFormat(url: stagedURL) else {
+                    try? FileManager.default.removeItem(at: stagedURL)
+                    try? await dataActor.deleteItem(id: entry.id)
+                    await markItemRemoved(id: entry.id, relativePath: nil, fingerprint: nil, cancelled: false)
+                    return .failed(
+                        ImportFailure(
+                            filename: stagedURL.lastPathComponent,
+                            reason: .unsupportedFormat(stagedURL.pathExtension.uppercased())
+                        )
+                    )
+                }
+                sourceURL = stagedURL
+                preferredFilename = stagedURL.lastPathComponent
+                resolvedFormat = actualFormat
+                let stagedTitle = Self.fallbackTitle(for: stagedURL)
+                if !stagedTitle.isEmpty {
+                    resolvedFallbackTitle = stagedTitle
+                }
+            } catch is CancellationError {
+                try? await dataActor.deleteItem(id: entry.id)
+                await markItemRemoved(id: entry.id, relativePath: nil, fingerprint: nil, cancelled: true)
+                return .cancelled
+            } catch {
+                try? await dataActor.deleteItem(id: entry.id)
+                await markItemRemoved(id: entry.id, relativePath: nil, fingerprint: nil, cancelled: false)
+                return .failed(ImportFailure(filename: entry.filename, reason: ImportFailureReason.from(error)))
+            }
+        }
+
+        var movedDeferredTempFile = false
+        defer {
+            if isDeferredTempFile && !movedDeferredTempFile {
+                try? FileManager.default.removeItem(at: sourceURL)
+            }
+        }
+
+        let reservedFingerprint = Mutex<String?>(nil)
+        let disposition: FileImportDisposition
+        do {
+            disposition = try await fileStore.importFileIntoDocuments(
+                from: sourceURL,
+                preferredFilename: preferredFilename,
+                moveIfPossible: isDeferredTempFile,
+                shouldImport: { [self] fingerprint in
+                    guard await self.reserveFingerprint(fingerprint) else { return false }
+                    reservedFingerprint.withLock { $0 = fingerprint }
+                    return true
+                },
+                onProgress: throttledProgress
+            )
+        } catch is CancellationError {
+            let fp = reservedFingerprint.withLock { $0 }
+            try? await dataActor.deleteItem(id: entry.id)
+            await markItemRemoved(id: entry.id, relativePath: nil, fingerprint: fp, cancelled: true)
+            return .cancelled
+        } catch {
+            let fp = reservedFingerprint.withLock { $0 }
+            try? await dataActor.deleteItem(id: entry.id)
+            await markItemRemoved(id: entry.id, relativePath: nil, fingerprint: fp, cancelled: false)
+            return .failed(ImportFailure(filename: preferredFilename, reason: ImportFailureReason.from(error)))
+        }
+
+        let relativePath: String
+        let fingerprint: String
+        switch disposition {
+        case .duplicate:
+            try? await dataActor.deleteItem(id: entry.id)
+            await markItemRemoved(id: entry.id, relativePath: nil, fingerprint: nil, cancelled: false)
+            return .duplicate
+        case .imported(let path, let fp):
+            movedDeferredTempFile = true
+            relativePath = path
+            fingerprint = fp
+        }
+
+        await registerInFlightRelativePath(relativePath)
+
+        let copiedURL = fileStore.mediaURL(forRelativePath: relativePath)
+        let metadata: MediaMetadata
+        do {
+            metadata = try await mediaInspector.inspect(url: copiedURL)
+        } catch is CancellationError {
+            try? fileStore.deleteFile(atRelativePath: relativePath)
+            try? await dataActor.deleteItem(id: entry.id)
+            await markItemRemoved(id: entry.id, relativePath: relativePath, fingerprint: fingerprint, cancelled: true)
+            return .cancelled
+        } catch {
+            try? fileStore.deleteFile(atRelativePath: relativePath)
+            try? await dataActor.deleteItem(id: entry.id)
+            await markItemRemoved(id: entry.id, relativePath: relativePath, fingerprint: fingerprint, cancelled: false)
+            return .failed(ImportFailure(filename: preferredFilename, reason: ImportFailureReason.from(error)))
+        }
+
+        let artworkFilename = saveArtworkIfPresent(metadata.artworkData, itemID: entry.id)
+
+        do {
+            try await dataActor.finalizeImport(
+                id: entry.id,
+                relativePath: relativePath,
+                fingerprint: fingerprint,
+                title: metadata.title ?? resolvedFallbackTitle,
+                format: resolvedFormat.displayLabel,
+                isVideo: metadata.isVideo,
+                duration: metadata.duration,
+                artworkFile: artworkFilename
+            )
+            await markItemFinalized(id: entry.id, relativePath: relativePath, fingerprint: fingerprint)
+            return .imported(entry.id)
+        } catch {
+            try? fileStore.deleteFile(atRelativePath: relativePath)
+            if let artworkFilename {
+                try? fileStore.deleteArtwork(filename: artworkFilename)
+            }
+            try? await dataActor.deleteItem(id: entry.id)
+            await markItemRemoved(id: entry.id, relativePath: relativePath, fingerprint: fingerprint, cancelled: false)
+            return .failed(ImportFailure(filename: preferredFilename, reason: .unreadableFile))
+        }
     }
 
     /// Imports a media file that already lives inside `Documents/` (e.g., dropped via Files app or moved from `Incoming/`).
@@ -454,43 +674,7 @@ actor ImportService {
         }
     }
 
-    private func copyWithThrottledProgress(
-        itemID: UUID,
-        sourceURL: URL,
-        preferredFilename: String
-    ) async throws -> String {
-        struct ProgressThrottle {
-            // Caller already emitted initial 0.0 progress before starting the copy.
-            var lastProgress: Double = 0
-            var lastEmitted: ContinuousClock.Instant?
-        }
-        let throttle = Mutex(ProgressThrottle())
-        let emitProgress = self.onImportProgress
-        let minInterval = self.progressMinInterval
-
-        return try await fileStore.copyIntoDocuments(
-            from: sourceURL,
-            preferredFilename: preferredFilename
-        ) { progress in
-            let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
-            let shouldEmit = throttle.withLock { state -> Bool in
-                guard clamped > state.lastProgress else { return false }
-                let now = ContinuousClock.now
-                let isCompletion = clamped >= 1.0
-                let movedEnough = clamped - state.lastProgress >= 0.005
-                let timeElapsed = state.lastEmitted.map { $0.duration(to: now) >= minInterval } ?? true
-                guard isCompletion || (movedEnough && timeElapsed) else { return false }
-                state.lastProgress = clamped
-                state.lastEmitted = now
-                return true
-            }
-            if shouldEmit {
-                emitProgress(itemID, clamped)
-            }
-        }
-    }
-
-    private func saveArtworkIfPresent(_ data: Data?, itemID: UUID) -> String? {
+    private nonisolated func saveArtworkIfPresent(_ data: Data?, itemID: UUID) -> String? {
         guard let data, !data.isEmpty else { return nil }
         let filename = "\(itemID.uuidString).jpg"
         return try? fileStore.saveArtwork(data, filename: filename)

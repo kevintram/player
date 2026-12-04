@@ -368,18 +368,22 @@ struct ImportServiceTests {
 
         let url1 = URL(fileURLWithPath: "/picker/cancel-1.mp3")
         let url2 = URL(fileURLWithPath: "/picker/cancel-2.mp3")
-        fileStore.seedSourceFile(url: url1, fingerprint: "fp-c1")
-        fileStore.seedSourceFile(url: url2, fingerprint: "fp-c2")
-        fileStore.setCopyStartHook({
-            try await Task.sleep(for: .seconds(5))
-        }, forFilename: "cancel-1.mp3")
+        let url3 = URL(fileURLWithPath: "/picker/cancel-3.mp3")
+        let url4 = URL(fileURLWithPath: "/picker/cancel-4.mp3")
+        let url5 = URL(fileURLWithPath: "/picker/cancel-5.mp3")
+        for (idx, url) in [url1, url2, url3, url4, url5].enumerated() {
+            fileStore.seedSourceFile(url: url, fingerprint: "fp-c\(idx + 1)")
+            fileStore.setCopyStartHook({
+                try await Task.sleep(for: .seconds(5))
+            }, forFilename: url.lastPathComponent)
+        }
 
         let importTask = Task {
-            await service.importFiles(urls: [url1, url2])
+            await service.importFiles(urls: [url1, url2, url3, url4, url5])
         }
-        // Wait until placeholders are inserted, then cancel mid-copy.
+        // Wait until all 5 placeholders are inserted, then cancel mid-copy.
         for _ in 0..<50 {
-            if (try? await dataActor.fetchAllLibraryRecords().count) == 2 {
+            if (try? await dataActor.fetchAllLibraryRecords().count) == 5 {
                 break
             }
             try await Task.sleep(for: .milliseconds(10))
@@ -389,6 +393,342 @@ struct ImportServiceTests {
 
         #expect(result.importedIDs.isEmpty)
         #expect(try await dataActor.fetchAllLibraryRecords().isEmpty)
-        #expect(clearedIDs.withLock { $0.count } == 2)
+        #expect(clearedIDs.withLock { $0.count } == 5)
+        let snapshot = await service.activeSnapshot()
+        #expect(snapshot.itemIDs.isEmpty)
+        #expect(snapshot.fingerprints.isEmpty)
+        #expect(snapshot.relativePaths.isEmpty)
+    }
+
+    @Test
+    func importsConcurrentlyWithinBoundedWorkersAndDeduplicatesInFlight() async throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let fileStore = FakeFileStore()
+        let inspector = FakeMediaInspector()
+        let clock = FakeClock()
+        let dataActor = LibraryDataActor(modelContainer: container)
+
+        struct BarrierState {
+            var active = 0
+            var peak = 0
+            var reachedConcurrency = false
+            var waiters: [CheckedContinuation<Void, Never>] = []
+        }
+        let barrier = Mutex(BarrierState())
+
+        var urls: [URL] = []
+        // Put duplicate fingerprint on files 1 and 2 (same initial wave) so file 2 hits in-flight dedupe
+        // while file 1 is paused mid-copy (before SQLite finalization).
+        for idx in 1...6 {
+            let url = URL(fileURLWithPath: "/picker/par-\(idx).mp3")
+            let fp = (idx == 2) ? "fp-par-1" : "fp-par-\(idx)"
+            fileStore.seedSourceFile(url: url, fingerprint: fp)
+            fileStore.setCopyStartHook({
+                let shouldWait = barrier.withLock { s -> Bool in
+                    s.active += 1
+                    s.peak = max(s.peak, s.active)
+                    if s.active >= 2 {
+                        s.reachedConcurrency = true
+                        let toResume = s.waiters
+                        s.waiters.removeAll()
+                        for cont in toResume {
+                            cont.resume()
+                        }
+                        return false
+                    }
+                    return !s.reachedConcurrency
+                }
+                if shouldWait {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        let resumeNow = barrier.withLock { s -> Bool in
+                            if s.reachedConcurrency {
+                                return true
+                            }
+                            s.waiters.append(cont)
+                            return false
+                        }
+                        if resumeNow {
+                            cont.resume()
+                        }
+                    }
+                }
+                defer { barrier.withLock { $0.active -= 1 } }
+            }, forFilename: url.lastPathComponent)
+            urls.append(url)
+        }
+
+        let service = ImportService(
+            dataActor: dataActor,
+            fileStore: fileStore,
+            mediaInspector: inspector,
+            clock: clock,
+            maxConcurrentImports: 3
+        )
+
+        let result = await service.importFiles(urls: urls)
+        #expect(result.importedIDs.count == 5)
+        #expect(result.skippedDuplicates == 1)
+        #expect(result.failures.isEmpty)
+
+        let peak = barrier.withLock { $0.peak }
+        #expect(peak >= 2 && peak <= 3)
+
+        let snapshot = await service.activeSnapshot()
+        #expect(snapshot.itemIDs.isEmpty)
+        #expect(snapshot.fingerprints.isEmpty)
+        #expect(snapshot.relativePaths.isEmpty)
+    }
+
+    @Test
+    func deferredImportShowsPlaceholdersImmediatelyAndMovesStagedFilesWithoutDoubleCopy() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("player-deferred-\(UUID().uuidString)", isDirectory: true)
+        let docs = tempRoot.appendingPathComponent("Documents", isDirectory: true)
+        let art = tempRoot.appendingPathComponent("Artwork", isDirectory: true)
+        let staging = tempRoot.appendingPathComponent("Staging", isDirectory: true)
+        let external = tempRoot.appendingPathComponent("External", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: external, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let fileStore = try LocalFileStore(documentsURL: docs, artworkDirectoryURL: art, incomingDirectoryURL: nil)
+        let inspector = FakeMediaInspector()
+        inspector.setDefaultResult(.success(MediaMetadata(title: "Clip", duration: 120, isVideo: true)))
+        let clock = FakeClock()
+        let dataActor = LibraryDataActor(modelContainer: container)
+
+        let service = ImportService(
+            dataActor: dataActor,
+            fileStore: fileStore,
+            mediaInspector: inspector,
+            clock: clock
+        )
+
+        let payload = Data(repeating: 0x42, count: 128 * 1024)
+        let staged1 = staging.appendingPathComponent("clip-1.mp4")
+        let stagedDup = staging.appendingPathComponent("clip-dup.mp4")
+        let stagedBad = staging.appendingPathComponent("clip-bad.mkv")
+        let sawPlaceholdersBeforePrepareFinished = Mutex(false)
+
+        // Gate failure/unsupported workers until source 0 observes all 4 placeholders in SQLite.
+        struct GateState {
+            var opened = false
+            var waiters: [CheckedContinuation<Void, Never>] = []
+        }
+        let gate = Mutex(GateState())
+        @Sendable func waitForGate() async {
+            await withCheckedContinuation { cont in
+                let openNow = gate.withLock { s -> Bool in
+                    if s.opened { return true }
+                    s.waiters.append(cont)
+                    return false
+                }
+                if openNow { cont.resume() }
+            }
+        }
+        @Sendable func openGate() {
+            let waiters = gate.withLock { s -> [CheckedContinuation<Void, Never>] in
+                s.opened = true
+                let w = s.waiters
+                s.waiters.removeAll()
+                return w
+            }
+            for cont in waiters { cont.resume() }
+        }
+
+        let sources = [
+            DeferredImportSource(
+                suggestedFilename: "Clip 1",
+                format: .mov,
+                fallbackTitle: "Clip 1"
+            ) { onProgress in
+                let count = (try? await dataActor.fetchAllLibraryRecords().count) ?? 0
+                if count == 4 {
+                    sawPlaceholdersBeforePrepareFinished.withLock { $0 = true }
+                }
+                openGate()
+                onProgress(0.5)
+                try payload.write(to: staged1)
+                return staged1
+            },
+            DeferredImportSource(
+                suggestedFilename: "Clip Dup",
+                format: .mov,
+                fallbackTitle: "Clip Dup"
+            ) { _ in
+                await waitForGate()
+                try payload.write(to: stagedDup)
+                return stagedDup
+            },
+            DeferredImportSource(
+                suggestedFilename: "Broken Video",
+                format: .mov,
+                fallbackTitle: "Broken Video"
+            ) { _ in
+                await waitForGate()
+                throw FileStoreError.iCloudDownloadFailed("Broken Video")
+            },
+            DeferredImportSource(
+                suggestedFilename: "Bad Container",
+                format: .mov,
+                fallbackTitle: "Bad Container"
+            ) { _ in
+                await waitForGate()
+                try payload.write(to: stagedBad)
+                return stagedBad
+            }
+        ]
+
+        let result = await service.importDeferredSources(sources)
+        #expect(sawPlaceholdersBeforePrepareFinished.withLock { $0 })
+        #expect(result.importedIDs.count == 1)
+        #expect(result.skippedDuplicates == 1)
+        #expect(result.failures == [
+            ImportFailure(filename: "Broken Video", reason: .iCloudDownloadFailed),
+            ImportFailure(filename: "clip-bad.mkv", reason: .unsupportedFormat("MKV"))
+        ])
+
+        // Staged files must have been moved (not copied) or cleaned up on duplicate/unsupported.
+        #expect(!FileManager.default.fileExists(atPath: staged1.path))
+        #expect(!FileManager.default.fileExists(atPath: stagedDup.path))
+        #expect(!FileManager.default.fileExists(atPath: stagedBad.path))
+
+        let records = try await dataActor.fetchAllLibraryRecords()
+        #expect(records.count == 1)
+        #expect(records.first?.format == "MP4")
+        let importedPath = try #require(records.first?.relativePath)
+        #expect(fileStore.fileExists(atRelativePath: importedPath))
+
+        // Verify coordinated external import clones/copies once and preserves source while skipping duplicates.
+        let externalFile = external.appendingPathComponent("external.mp4")
+        let uniquePayload = Data(repeating: 0x7A, count: 64 * 1024)
+        try uniquePayload.write(to: externalFile)
+
+        let firstExternal = await service.importFiles(urls: [externalFile])
+        #expect(firstExternal.importedIDs.count == 1)
+        #expect(FileManager.default.fileExists(atPath: externalFile.path))
+
+        let duplicateExternal = await service.importFiles(urls: [externalFile])
+        #expect(duplicateExternal.importedIDs.isEmpty)
+        #expect(duplicateExternal.skippedDuplicates == 1)
+    }
+
+    @Test
+    func localFileStoreStreamCopyCloneNormalizationCollisionsAndPhotoNameSanitization() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("player-lfs-\(UUID().uuidString)", isDirectory: true)
+        let docs = tempRoot.appendingPathComponent("Documents", isDirectory: true)
+        let art = tempRoot.appendingPathComponent("Artwork", isDirectory: true)
+        let incoming = tempRoot.appendingPathComponent("Incoming", isDirectory: true)
+        let srcDir = tempRoot.appendingPathComponent("Source", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fileStore = try LocalFileStore(documentsURL: docs, artworkDirectoryURL: art, incomingDirectoryURL: incoming)
+
+        // 1. Multi-chunk 5 MB stagedStreamCopy emits intermediate progress + 1.0 and leaves no hidden files.
+        let largeSource = srcDir.appendingPathComponent("big.mp4")
+        let largeData = Data(repeating: 0xAB, count: 5 * 1024 * 1024)
+        try largeData.write(to: largeSource)
+        let streamTicks = Mutex<[Double]>([])
+        let streamedName = try fileStore.stagedStreamCopy(
+            from: largeSource,
+            sanitizedFilename: "big.mp4",
+            isCancelled: { false },
+            onProgress: { p in streamTicks.withLock { $0.append(p) } }
+        )
+        #expect(streamedName == "big.mp4")
+        #expect(try Data(contentsOf: fileStore.mediaURL(forRelativePath: streamedName)).count == largeData.count)
+        let ticks = streamTicks.withLock { $0 }
+        #expect(ticks.first == 0)
+        #expect(ticks.last == 1.0)
+        #expect(ticks.count >= 4)
+
+        // Mid-copy cancellation throws CancellationError and cleans up hidden staging file.
+        let cancelAfterFirst = Mutex(false)
+        #expect(throws: CancellationError.self) {
+            _ = try fileStore.stagedStreamCopy(
+                from: largeSource,
+                sanitizedFilename: "cancelled.mp4",
+                isCancelled: { cancelAfterFirst.withLock { $0 } },
+                onProgress: { p in
+                    if p > 0 { cancelAfterFirst.withLock { $0 = true } }
+                }
+            )
+        }
+        let docContentsAfterCancel = try FileManager.default.contentsOfDirectory(atPath: docs.path)
+        #expect(!docContentsAfterCancel.contains(where: { $0.hasPrefix(".player-import-") }))
+
+        // 2. Read-only (0o444) source cloned via importFileIntoDocuments gets normalized to 0o644 and deletes cleanly.
+        let readOnlySource = srcDir.appendingPathComponent("locked.mp4")
+        try Data("readonly-media-bytes".utf8).write(to: readOnlySource)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: readOnlySource.path)
+        let cloneDisp = try await fileStore.importFileIntoDocuments(
+            from: readOnlySource,
+            preferredFilename: "locked.mp4",
+            moveIfPossible: false,
+            shouldImport: { _ in true },
+            onProgress: { _ in }
+        )
+        guard case .imported(let clonedPath, _) = cloneDisp else {
+            Issue.record("Expected imported disposition")
+            return
+        }
+        let clonedAttrs = try FileManager.default.attributesOfItem(atPath: fileStore.mediaURL(forRelativePath: clonedPath).path)
+        let posix = clonedAttrs[.posixPermissions] as? Int
+        #expect(posix == 0o644)
+        try fileStore.deleteFile(atRelativePath: clonedPath)
+        #expect(!fileStore.fileExists(atRelativePath: clonedPath))
+
+        // 3. Concurrent filename collisions produce 4 distinct files without overwriting.
+        var collisionSources: [URL] = []
+        for idx in 1...4 {
+            let url = srcDir.appendingPathComponent("src-\(idx).mp4")
+            try Data("payload-\(idx)".utf8).write(to: url)
+            collisionSources.append(url)
+        }
+        let importedPaths = try await withThrowingTaskGroup(of: String.self) { group in
+            for url in collisionSources {
+                group.addTask {
+                    let disp = try await fileStore.importFileIntoDocuments(
+                        from: url,
+                        preferredFilename: "same.mp4",
+                        moveIfPossible: false,
+                        shouldImport: { _ in true },
+                        onProgress: { _ in }
+                    )
+                    guard case .imported(let path, _) = disp else {
+                        throw FileStoreError.unreadableFile("same.mp4")
+                    }
+                    return path
+                }
+            }
+            var paths: [String] = []
+            for try await p in group { paths.append(p) }
+            return paths
+        }
+        #expect(Set(importedPaths) == ["same.mp4", "same 2.mp4", "same 3.mp4", "same 4.mp4"])
+
+        // 4. Stale hidden staging cleanup removes old hidden files and preserves visible files.
+        let staleDocStaging = docs.appendingPathComponent(".player-import-stale")
+        let staleIncomingStaging = incoming.appendingPathComponent(".staging-stale")
+        try Data("stale".utf8).write(to: staleDocStaging)
+        try Data("stale".utf8).write(to: staleIncomingStaging)
+        fileStore.cleanStaleStagingFiles(olderThan: Date().addingTimeInterval(60))
+        #expect(!FileManager.default.fileExists(atPath: staleDocStaging.path))
+        #expect(!FileManager.default.fileExists(atPath: staleIncomingStaging.path))
+        #expect(fileStore.fileExists(atRelativePath: "same.mp4"))
+
+        // 5. PhotoStagingHelper handles empty, whitespace, dot-only, and dotted titles safely.
+        let movURL = URL(fileURLWithPath: "/tmp/export.mov")
+        #expect(PhotoStagingHelper.normalizedSuggestedName(nil, fallbackIndex: 2) == "Video 2")
+        #expect(PhotoStagingHelper.normalizedSuggestedName("", fallbackIndex: 2) == "Video 2")
+        #expect(PhotoStagingHelper.normalizedSuggestedName("   ", fallbackIndex: 2) == "Video 2")
+        #expect(PhotoStagingHelper.normalizedSuggestedName("...", fallbackIndex: 2) == "Video 2")
+        #expect(PhotoStagingHelper.buildFilename(suggestedName: "...", tempURL: movURL) == "Video 1.mov")
+        #expect(PhotoStagingHelper.buildFilename(suggestedName: "   ", tempURL: movURL) == "Video 1.mov")
+        #expect(PhotoStagingHelper.cleanFallbackTitle(from: "My.Vacation.Trip") == "My.Vacation.Trip")
+        #expect(PhotoStagingHelper.cleanFallbackTitle(from: "My.Vacation.mp4") == "My.Vacation")
     }
 }
