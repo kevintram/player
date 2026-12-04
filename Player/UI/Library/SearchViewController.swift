@@ -26,6 +26,8 @@ final class SearchViewController: UIViewController {
     private let noResultsLabel = UILabel()
     private var currentQuery: String = ""
     private var lastRenderedRecords: [Item: MediaItemRecord] = [:]
+    private var lastRenderedCurrentItemID: UUID?
+    private var lastRenderedIsPlaying = false
 
     var onSelectItem: ((MediaItemRecord) -> Void)?
     var onPlayNext: ((MediaItemRecord) -> Void)?
@@ -56,7 +58,7 @@ final class SearchViewController: UIViewController {
 
     override func updateProperties() {
         super.updateProperties()
-        // Tracks @Observable LibraryStore.items automatically.
+        // Tracks @Observable LibraryStore.items and the player's current item automatically.
         applyContent()
     }
 
@@ -196,7 +198,14 @@ final class SearchViewController: UIViewController {
 
         let resultRegistration = UICollectionView.CellRegistration<MediaItemCell, UUID> { [weak self] cell, _, itemID in
             guard let self, let item = self.environment.libraryStore.item(withID: itemID) else { return }
-            cell.configure(with: item, isHighlighted: false, loader: self.environment.artworkLoader)
+            let playback = self.environment.playbackController
+            cell.configure(
+                with: item,
+                isHighlighted: false,
+                rowState: playback.rowState(for: itemID),
+                levelMeter: playback.levelMeter,
+                loader: self.environment.artworkLoader
+            )
         }
 
         let headerRegistration = UICollectionView.SupplementaryRegistration<RecentlyPlayedHeaderView>(
@@ -260,6 +269,16 @@ final class SearchViewController: UIViewController {
             }
         }
 
+        let playback = environment.playbackController
+        let currentItemID = playback.currentItem?.id
+        let isPlaying = playback.isPlaying
+        if currentItemID != lastRenderedCurrentItemID || isPlaying != lastRenderedIsPlaying {
+            let affected = [currentItemID, lastRenderedCurrentItemID].compactMap { $0 }.map(Item.result)
+            changedItems += affected.filter { currentSnapshot.indexOfItem($0) != nil && !changedItems.contains($0) }
+        }
+        lastRenderedCurrentItemID = currentItemID
+        lastRenderedIsPlaying = isPlaying
+
         let desiredSections = targetSection.map { [$0] } ?? []
         if currentSnapshot.sectionIdentifiers != desiredSections
             || currentSnapshot.itemIdentifiers != items
@@ -291,6 +310,14 @@ extension SearchViewController: UISearchResultsUpdating {
 }
 
 extension SearchViewController: UICollectionViewDelegate {
+    func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+        (cell as? PlayingBarsHosting)?.setBarsOnScreen(true)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+        (cell as? PlayingBarsHosting)?.setBarsOnScreen(false)
+    }
+
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
         guard let itemIdentifier = dataSource.itemIdentifier(for: indexPath),

@@ -25,6 +25,12 @@ enum ThemeColors {
             : UIColor.black.withAlphaComponent(0.10)
     }
 
+    static let pillBackground = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.14)
+            : UIColor.black.withAlphaComponent(0.06)
+    }
+
     static let waveformTileBackground = UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(white: 0.14, alpha: 1)

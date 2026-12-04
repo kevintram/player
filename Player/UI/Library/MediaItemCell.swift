@@ -1,6 +1,6 @@
 import UIKit
 
-final class MediaItemCell: UICollectionViewListCell {
+final class MediaItemCell: UICollectionViewListCell, PlayingBarsHosting {
     static let reuseIdentifier = "MediaItemCell"
 
     private let highlightBackdrop = UIView()
@@ -10,6 +10,9 @@ final class MediaItemCell: UICollectionViewListCell {
     private let progressTrack = UIView()
     private let progressFill = UIView()
     private var progressFillWidthConstraint: NSLayoutConstraint?
+    private let playPill = PlayPillView()
+    private let formatLabel = UILabel()
+    private lazy var pillRow = UIStackView(arrangedSubviews: [playPill, formatLabel])
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -26,6 +29,7 @@ final class MediaItemCell: UICollectionViewListCell {
         artworkView.resetForReuse()
         titleLabel.text = nil
         subtitleLabel.text = nil
+        formatLabel.text = nil
         progressTrack.isHidden = true
         highlightBackdrop.isHidden = true
         accessibilityLabel = nil
@@ -84,11 +88,21 @@ final class MediaItemCell: UICollectionViewListCell {
         let trackHeight = progressTrack.heightAnchor.constraint(equalToConstant: 3)
         trackHeight.priority = UILayoutPriority(999)
 
-        let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel, progressTrack])
+        formatLabel.font = subtitleLabel.font
+        formatLabel.adjustsFontForContentSizeCategory = true
+        formatLabel.textColor = ThemeColors.secondaryInk
+
+        pillRow.axis = .horizontal
+        pillRow.alignment = .center
+        pillRow.spacing = 8
+        pillRow.isHidden = true
+
+        let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel, progressTrack, pillRow])
         textStack.axis = .vertical
         textStack.alignment = .leading
         textStack.spacing = 3
         textStack.setCustomSpacing(5, after: subtitleLabel)
+        textStack.setCustomSpacing(6, after: titleLabel)
         textStack.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(textStack)
 
@@ -121,20 +135,38 @@ final class MediaItemCell: UICollectionViewListCell {
         ])
     }
 
-    func configure(with item: MediaItemRecord, isHighlighted: Bool, loader: ArtworkLoader) {
-        artworkView.configure(
-            artworkFile: item.artworkFile,
-            isVideo: item.isVideo,
-            showsVideoBadge: item.importState == .ready,
-            loader: loader
-        )
+    func setBarsOnScreen(_ isOnScreen: Bool) {
+        playPill.setBarsOnScreen(isOnScreen)
+    }
+
+    func configure(
+        with item: MediaItemRecord,
+        isHighlighted: Bool,
+        rowState: NowPlayingRowState,
+        levelMeter: AudioLevelMeter?,
+        loader: ArtworkLoader
+    ) {
+        // The pill's ▶ already says "playable", so the artwork no longer needs a video badge.
+        artworkView.configure(artworkFile: item.artworkFile, isVideo: item.isVideo, showsVideoBadge: false, loader: loader)
 
         titleLabel.text = item.title
         subtitleLabel.text = item.subtitleText
         highlightBackdrop.isHidden = !isHighlighted
 
+        let isReady = item.importState == .ready
+        subtitleLabel.isHidden = isReady
+        pillRow.isHidden = !isReady
+        if isReady {
+            formatLabel.text = item.format
+            playPill.configure(with: item, rowState: rowState, levelMeter: levelMeter)
+        }
+
         isAccessibilityElement = true
-        accessibilityLabel = "\(item.title), \(item.subtitleText)"
+        switch rowState {
+        case .notCurrent: accessibilityLabel = "\(item.title), \(item.subtitleText)"
+        case .playing: accessibilityLabel = "\(item.title), Playing, \(item.subtitleText)"
+        case .paused: accessibilityLabel = "\(item.title), Paused, \(item.subtitleText)"
+        }
 
         switch item.importState {
         case .importing(let progress):
@@ -160,13 +192,13 @@ final class MediaItemCell: UICollectionViewListCell {
         case .ready:
             artworkView.alpha = item.isPlayed ? 0.78 : 1.0
             titleLabel.textColor = ThemeColors.primaryInk
-            if !item.isPlayed && item.position > 0 && item.duration > 0 {
-                progressTrack.isHidden = false
-                progressFill.backgroundColor = ThemeColors.primaryInk
-                progressFillWidthConstraint?.constant = CGFloat(max(item.playbackProgress, 0.03)) * 120
+            progressTrack.isHidden = true
+            let isStarted = !item.isPlayed && item.position > 0 && item.duration > 0
+            if item.isPlayed {
+                accessibilityValue = "Played"
+            } else if isStarted {
                 accessibilityValue = "\(Int((item.playbackProgress * 100).rounded())) percent played"
             } else {
-                progressTrack.isHidden = true
                 accessibilityValue = nil
             }
         }
