@@ -53,9 +53,9 @@ final class PlayerViewController: UIViewController {
     private let elapsedLabel = UILabel()
     private let remainingLabel = UILabel()
 
-    private let skipBackButton = UIButton(type: .system)
-    private let playPauseButton = UIButton(type: .system)
-    private let skipForwardButton = UIButton(type: .system)
+    internal let skipBackButton = TransportControlButton()
+    internal let playPauseButton = TransportControlButton()
+    internal let skipForwardButton = TransportControlButton()
     let toolbarView = PlayerToolbarView()
     private var routePickerView: AVRoutePickerView?
 
@@ -77,6 +77,7 @@ final class PlayerViewController: UIViewController {
     private var lastRenderedRate: Double?
     private var lastPiPIsActive: Bool?
     private var isAppInBackground = false
+    private var isPlayerVisible = false
     private var transportStack: UIStackView!
 
     var onPiPStateChanged: ((PlayerViewController, Bool) -> Void)?
@@ -120,6 +121,7 @@ final class PlayerViewController: UIViewController {
         super.viewWillAppear(animated)
         setNeedsUpdateProperties()
         updatePropertiesIfNeeded()
+        isPlayerVisible = true
         if !isAppInBackground {
             if environment.playbackController.currentItem?.isVideo == true {
                 videoView.attach(player: environment.playbackController.player)
@@ -130,13 +132,19 @@ final class PlayerViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        isPlayerVisible = true
         installAirPlayPickerIfNeeded()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        isPlayerVisible = false
+        let isDismissed = isBeingDismissed || presentingViewController == nil
+        if isDismissed {
+            resetTransportButtonAnimations()
+        }
         // Detach only after dismissal actually completes (not during cancelled swipe-down) and PiP isn't active.
-        if (isBeingDismissed || presentingViewController == nil) && !isPiPStartingOrActive {
+        if isDismissed && !isPiPStartingOrActive {
             if glowLoadTask != nil {
                 glowLoadTask?.cancel()
                 glowLoadTask = nil
@@ -144,6 +152,12 @@ final class PlayerViewController: UIViewController {
             }
             videoView.detachPlayer()
         }
+    }
+
+    private func resetTransportButtonAnimations() {
+        skipBackButton.resetTransientAnimations()
+        playPauseButton.resetTransientAnimations()
+        skipForwardButton.resetTransientAnimations()
     }
 
     override func updateProperties() {
@@ -169,6 +183,7 @@ final class PlayerViewController: UIViewController {
 
     func handleDidEnterBackground() {
         isAppInBackground = true
+        resetTransportButtonAnimations()
         glowLoadTask?.cancel()
         glowLoadTask = nil
         // Keep video playing as audio unless the user explicitly started PiP or AirPlay video is active.
@@ -520,11 +535,13 @@ final class PlayerViewController: UIViewController {
 
     private func setupTransport() {
         let skipConfig = UIImage.SymbolConfiguration(pointSize: 32, weight: .regular)
-        skipBackButton.setImage(UIImage(systemName: "gobackward.15", withConfiguration: skipConfig), for: .normal)
+        skipBackButton.setImage(UIImage(systemName: "gobackward.15", withConfiguration: skipConfig), animated: false)
         skipBackButton.tintColor = ThemeColors.primaryInk
         skipBackButton.accessibilityLabel = "Skip Back 15 Seconds"
         skipBackButton.addAction(UIAction { [weak self] _ in
-            self?.environment.playbackController.skipBackward(seconds: 15)
+            guard let self else { return }
+            self.skipBackButton.triggerSkipSpin(.counterClockwise)
+            self.environment.playbackController.skipBackward(seconds: 15)
         }, for: .touchUpInside)
 
         playPauseButton.tintColor = ThemeColors.primaryInk
@@ -532,17 +549,20 @@ final class PlayerViewController: UIViewController {
             self?.environment.playbackController.togglePlayPause()
         }, for: .touchUpInside)
 
-        skipForwardButton.setImage(UIImage(systemName: "goforward.30", withConfiguration: skipConfig), for: .normal)
+        skipForwardButton.setImage(UIImage(systemName: "goforward.30", withConfiguration: skipConfig), animated: false)
         skipForwardButton.tintColor = ThemeColors.primaryInk
         skipForwardButton.accessibilityLabel = "Skip Forward 30 Seconds"
         skipForwardButton.addAction(UIAction { [weak self] _ in
-            self?.environment.playbackController.skipForward(seconds: 30)
+            guard let self else { return }
+            self.skipForwardButton.triggerSkipSpin(.clockwise)
+            self.environment.playbackController.skipForward(seconds: 30)
         }, for: .touchUpInside)
 
         let transportStack = UIStackView(arrangedSubviews: [skipBackButton, playPauseButton, skipForwardButton])
         transportStack.axis = .horizontal
         transportStack.alignment = .center
         transportStack.spacing = 34
+        transportStack.clipsToBounds = false
         transportStack.translatesAutoresizingMaskIntoConstraints = false
         self.transportStack = transportStack
         view.addSubview(transportStack)
@@ -630,8 +650,12 @@ final class PlayerViewController: UIViewController {
         }
 
         if lastRenderedIsPlaying != isPlaying {
+            let shouldAnimate = lastRenderedIsPlaying != nil && isPlayerVisible && !isAppInBackground
             lastRenderedIsPlaying = isPlaying
-            playPauseButton.setImage(isPlaying ? Self.pauseButtonIcon : Self.playButtonIcon, for: .normal)
+            playPauseButton.setImage(
+                isPlaying ? Self.pauseButtonIcon : Self.playButtonIcon,
+                animated: shouldAnimate
+            )
             playPauseButton.accessibilityLabel = isPlaying ? "Pause" : "Play"
         }
 

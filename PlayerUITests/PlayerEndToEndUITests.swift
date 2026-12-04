@@ -270,4 +270,49 @@ final class PlayerEndToEndUITests: XCTestCase {
         sleep(2)
         capture("03_player_video")
     }
+
+    func testTransportControlAnimations() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        let trunkRow = mediaRow(in: app, startingWith: "Part 2 — Trunk")
+        if !trunkRow.waitForExistence(timeout: 10) {
+            throw XCTSkip("Seeded demo media not present in simulator Documents container.")
+        }
+
+        trunkRow.tap()
+        let skipForward = app.buttons["Skip Forward 30 Seconds"]
+        let skipBack = app.buttons["Skip Back 15 Seconds"]
+        let pauseButton = app.buttons["Pause"]
+        let playButton = app.buttons["Play"]
+        XCTAssertTrue(skipForward.waitForExistence(timeout: 5))
+        XCTAssertTrue(skipBack.exists)
+        XCTAssertTrue(pauseButton.waitForExistence(timeout: 5))
+
+        // Pause -> Play -> Pause symbol transition
+        pauseButton.tap()
+        XCTAssertTrue(playButton.waitForExistence(timeout: 3))
+        usleep(450_000)
+        playButton.tap()
+        XCTAssertTrue(pauseButton.waitForExistence(timeout: 3))
+        usleep(450_000)
+
+        // Single skip forward + rapid consecutive skip forward taps
+        skipForward.tap()
+        usleep(550_000)
+        skipForward.tap()
+        usleep(180_000)
+        skipForward.tap()
+        usleep(550_000)
+
+        // Single skip back + rapid consecutive skip back taps
+        skipBack.tap()
+        usleep(550_000)
+        skipBack.tap()
+        usleep(180_000)
+        skipBack.tap()
+        usleep(550_000)
+
+        capture("transport_controls")
+    }
 }

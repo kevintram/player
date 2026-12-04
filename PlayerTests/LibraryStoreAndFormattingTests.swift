@@ -1,7 +1,20 @@
+import AVFoundation
 import Foundation
 import Testing
 import UIKit
 @testable import Player
+
+@MainActor
+private final class ImmediateAudioSession: AudioSessionManaging {
+    var onShouldPause: (@MainActor () -> Void)?
+    var onShouldResume: (@MainActor () -> Void)?
+    var isCurrentlyPlaying: (@MainActor () -> Bool)?
+    func configureForMedia(isVideo: Bool) {}
+    func activateForPlayback(isVideo: Bool, completion: (@MainActor (Bool) -> Void)?) { completion?(true) }
+    func handleInterruption(type: AVAudioSession.InterruptionType, options: AVAudioSession.InterruptionOptions) {}
+    func handleRouteChange(reason: AVAudioSession.RouteChangeReason) {}
+    func handleMediaServicesReset() {}
+}
 
 @MainActor
 struct LibraryStoreAndFormattingTests {
@@ -290,7 +303,8 @@ struct LibraryStoreAndFormattingTests {
             fileStore: FakeFileStore(),
             mediaInspector: FakeMediaInspector(),
             clock: FakeClock(),
-            settings: SettingsStore(userDefaults: defaults)
+            settings: SettingsStore(userDefaults: defaults),
+            audioSession: ImmediateAudioSession()
         )
 
         let videoTrack = MediaItemRecord(
@@ -500,7 +514,8 @@ struct LibraryStoreAndFormattingTests {
             fileStore: FakeFileStore(),
             mediaInspector: FakeMediaInspector(),
             clock: FakeClock(),
-            settings: SettingsStore(userDefaults: defaults)
+            settings: SettingsStore(userDefaults: defaults),
+            audioSession: ImmediateAudioSession()
         )
         env.playbackController.setSpeed(1.0)
 
@@ -555,5 +570,106 @@ struct LibraryStoreAndFormattingTests {
         }
         #expect(!vc.decrementButton.isEnabled)
         #expect(vc.incrementButton.isEnabled)
+    }
+
+    @Test
+    func playerTransportButtonsPreserveAccessibilityAnimatePlayPauseSkipAndResetCleanly() throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let suiteName = "com.kevintram.player.transport.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = AppEnvironment(
+            modelContainer: container,
+            fileStore: FakeFileStore(),
+            mediaInspector: FakeMediaInspector(),
+            clock: FakeClock(),
+            settings: SettingsStore(userDefaults: defaults),
+            audioSession: ImmediateAudioSession()
+        )
+
+        let track = MediaItemRecord(
+            id: UUID(),
+            relativePath: "ep.m4a",
+            fingerprint: "fp-ep",
+            title: "Episode",
+            format: "M4A",
+            isVideo: false,
+            duration: 600,
+            position: 100,
+            isPlayed: false,
+            artworkFile: nil,
+            dateAdded: Date(),
+            importState: .ready
+        )
+        env.playbackController.load(track, autoplay: false, savePrevious: false)
+
+        // Attach to a real UIWindow and drive appearance lifecycle so on-window symbol animations run.
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let vc = PlayerViewController(environment: env)
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        vc.beginAppearanceTransition(true, animated: false)
+        vc.endAppearanceTransition()
+        vc.view.layoutIfNeeded()
+        defer {
+            vc.beginAppearanceTransition(false, animated: false)
+            vc.endAppearanceTransition()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        #expect(vc.skipBackButton.isAccessibilityElement)
+        #expect(vc.skipBackButton.accessibilityTraits.contains(.button))
+        #expect(vc.skipBackButton.accessibilityLabel == "Skip Back 15 Seconds")
+        #expect(vc.skipForwardButton.isAccessibilityElement)
+        #expect(vc.skipForwardButton.accessibilityTraits.contains(.button))
+        #expect(vc.skipForwardButton.accessibilityLabel == "Skip Forward 30 Seconds")
+        #expect(vc.playPauseButton.isAccessibilityElement)
+        #expect(vc.playPauseButton.accessibilityTraits.contains(.button))
+        #expect(vc.playPauseButton.accessibilityLabel == "Play")
+
+        // Play/Pause toggles update both accessibilityLabel and symbol image while visible on-window.
+        let playImage = try #require(vc.playPauseButton.image)
+        env.playbackController.play()
+        vc.updateProperties()
+        #expect(vc.playPauseButton.accessibilityLabel == "Pause")
+        let pauseImage = try #require(vc.playPauseButton.image)
+        #expect(pauseImage != playImage)
+
+        env.playbackController.pause()
+        vc.updateProperties()
+        #expect(vc.playPauseButton.accessibilityLabel == "Play")
+        #expect(vc.playPauseButton.image == playImage)
+
+        // Rapid skip taps and press/release transitions update highlight, transform, and playback position.
+        vc.skipForwardButton.isHighlighted = true
+        #expect(vc.skipForwardButton.highlightAlphaForTesting == 1)
+        vc.skipForwardButton.isHighlighted = false
+        #expect(vc.skipForwardButton.highlightAlphaForTesting == 0)
+        vc.skipForwardButton.sendActions(for: .touchUpInside)
+        vc.skipForwardButton.sendActions(for: .touchUpInside)
+        #expect(abs(env.playbackController.position - 160) < 0.01)
+
+        vc.skipBackButton.sendActions(for: .touchUpInside)
+        #expect(abs(env.playbackController.position - 145) < 0.01)
+
+        // Disabling while highlighted clears isHighlighted, highlight pill, and transform.
+        vc.skipBackButton.isHighlighted = true
+        vc.skipBackButton.isEnabled = false
+        #expect(!vc.skipBackButton.isHighlighted)
+        #expect(vc.skipBackButton.highlightAlphaForTesting == 0)
+        #expect(vc.skipBackButton.iconTransformForTesting == .identity)
+        #expect(vc.skipBackButton.accessibilityTraits.contains(.notEnabled))
+        vc.skipBackButton.isEnabled = true
+        #expect(!vc.skipBackButton.accessibilityTraits.contains(.notEnabled))
+
+        // Backgrounding while highlighted resets transient state cleanly without wedging isHighlighted.
+        vc.skipForwardButton.isHighlighted = true
+        vc.handleDidEnterBackground()
+        #expect(!vc.skipForwardButton.isHighlighted)
+        #expect(vc.skipForwardButton.highlightAlphaForTesting == 0)
+        #expect(vc.skipForwardButton.iconTransformForTesting == .identity)
+        vc.handleWillEnterForeground()
     }
 }

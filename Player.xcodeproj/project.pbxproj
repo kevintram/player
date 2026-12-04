@@ -33,6 +33,7 @@
 		596C7EC46083F98452044861 /* ImportCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04395C6A0AC8C297C9D5E4A0 /* ImportCoordinator.swift */; };
 		5A6014893EEE1F56FFD88F01 /* GlassSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A99AE8AFDBD977B5C1266862 /* GlassSupport.swift */; };
 		5AE60384499720C37DA8B749 /* SettingsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA4FE54A26B7837DEE5B480A /* SettingsStore.swift */; };
+		61614DA19B28478CBAF228DF /* TransportControlButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77F25630F68BB8AACD60F871 /* TransportControlButton.swift */; };
 		6686B13D23B31798E68EA1F0 /* QueueAndResumeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 991F027BD5B0FDEF9FBEE62E /* QueueAndResumeTests.swift */; };
 		6CE4D960488AC60486697E60 /* AppEnvironmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D015ACFECB6AE1440899AC5 /* AppEnvironmentTests.swift */; };
 		71A456D17343ADE991B2DF8E /* LibraryStoreAndFormattingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6D8A8F39CBAE5B4496540D9 /* LibraryStoreAndFormattingTests.swift */; };
@@ -141,6 +142,7 @@
 		6E724C2D9FBC1734DDA83C29 /* AppGroup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppGroup.swift; sourceTree = "<group>"; };
 		72A6C6445A93CCC3FB8BFDCA /* VideoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoView.swift; sourceTree = "<group>"; };
 		7761756475A90FB65F269C11 /* EmptyLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmptyLibraryView.swift; sourceTree = "<group>"; };
+		77F25630F68BB8AACD60F871 /* TransportControlButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransportControlButton.swift; sourceTree = "<group>"; };
 		7812E6BB57797C2BCCC61E0E /* PlayerUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PlayerUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		7A706BEA9DB8BE6E79919745 /* Player.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Player.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		80B9EAFA64E47E5FCF44AE0D /* RootTabBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootTabBarController.swift; sourceTree = "<group>"; };
@@ -198,6 +200,7 @@
 				A4BAEA1B54AAF4C358B0774D /* PlayerToolbarView.swift */,
 				ADFCB3943A9499710066A98A /* PlayerViewController.swift */,
 				09630185B8DB876D12FFC296 /* ScrubberControl.swift */,
+				77F25630F68BB8AACD60F871 /* TransportControlButton.swift */,
 				72A6C6445A93CCC3FB8BFDCA /* VideoView.swift */,
 			);
 			path = Player;
@@ -598,6 +601,7 @@
 				52E75F9988905EC77D98D58B /* SupportedMediaFormat.swift in Sources */,
 				F73A1F83E35638C10697B77F /* SystemClock.swift in Sources */,
 				0C06226A8C075FC5F8D82448 /* ToastView.swift in Sources */,
+				61614DA19B28478CBAF228DF /* TransportControlButton.swift in Sources */,
 				D8C7F8FDDBB9EC603430601B /* UpNextViewController.swift in Sources */,
 				ABB10B83EF717AFAE633C365 /* VideoView.swift in Sources */,
 			);
