@@ -127,6 +127,7 @@ final class ContinuePlayingCell: UICollectionViewCell, PlayingBarsHosting {
         remainingLabel.text = DurationFormatter.formatRemaining(item.remainingDuration)
 
         isAccessibilityElement = true
+        accessibilityIdentifier = "continuePlayingCard"
         accessibilityTraits = .button
         switch rowState {
         case .notCurrent: accessibilityLabel = item.title

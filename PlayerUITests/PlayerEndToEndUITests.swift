@@ -33,7 +33,9 @@ final class PlayerEndToEndUITests: XCTestCase {
     }
 
     private func mediaRow(in app: XCUIApplication, startingWith title: String) -> XCUIElement {
-        app.cells.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+        app.cells.matching(
+            NSPredicate(format: "identifier == %@ AND label BEGINSWITH %@", "mediaItemRow", title)
+        ).firstMatch
     }
 
     func testEmptyLibraryAndImportMenu() throws {

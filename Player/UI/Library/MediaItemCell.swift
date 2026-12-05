@@ -45,6 +45,7 @@ final class MediaItemCell: UICollectionViewListCell, PlayingBarsHosting {
     }
 
     private func setupViews() {
+        accessibilityIdentifier = "mediaItemRow"
         highlightBackdrop.backgroundColor = ThemeColors.highlightRowBackground
         highlightBackdrop.layer.cornerRadius = 14
         highlightBackdrop.layer.cornerCurve = .continuous
