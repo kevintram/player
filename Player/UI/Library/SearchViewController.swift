@@ -22,8 +22,6 @@ final class SearchViewController: UIViewController {
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Section, Item>!
     private let searchController = UISearchController(searchResultsController: nil)
-    private let noResultsContainer = UILayoutGuide()
-    private let noResultsLabel = UILabel()
     private var currentQuery: String = ""
     private var lastRenderedRecords: [Item: MediaItemRecord] = [:]
     private var lastRenderedCurrentItemID: UUID?
@@ -47,11 +45,9 @@ final class SearchViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = ThemeColors.background
         title = "Search"
-        navigationController?.navigationBar.prefersLargeTitles = true
         navigationItem.largeTitleDisplayMode = .inline
 
         setupCollectionView()
-        setupNoResultsLabel()
         configureDataSource()
         setupSearchController()
     }
@@ -154,40 +150,15 @@ final class SearchViewController: UIViewController {
                 Task { @MainActor in
                     await self.environment.libraryStore.deleteItem(id: itemID)
                     let deleted = self.environment.libraryStore.item(withID: itemID) == nil
-                    completion(deleted)
                     if deleted {
                         self.applyContent()
                     }
+                    completion(deleted)
                 }
             }
             return UISwipeActionsConfiguration(actions: [deleteAction])
         }
         return NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: layoutEnvironment)
-    }
-
-    private func setupNoResultsLabel() {
-        view.addLayoutGuide(noResultsContainer)
-
-        noResultsLabel.text = "No Results"
-        noResultsLabel.font = UIFontMetrics(forTextStyle: .headline).scaledFont(
-            for: .systemFont(ofSize: 17, weight: .semibold)
-        )
-        noResultsLabel.adjustsFontForContentSizeCategory = true
-        noResultsLabel.textColor = ThemeColors.secondaryInk
-        noResultsLabel.textAlignment = .center
-        noResultsLabel.isHidden = true
-        noResultsLabel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(noResultsLabel)
-
-        NSLayoutConstraint.activate([
-            noResultsContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            noResultsContainer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
-            noResultsContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            noResultsContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            noResultsLabel.centerXAnchor.constraint(equalTo: noResultsContainer.centerXAnchor),
-            noResultsLabel.centerYAnchor.constraint(equalTo: noResultsContainer.centerYAnchor)
-        ])
     }
 
     private func configureDataSource() {
@@ -251,12 +222,12 @@ final class SearchViewController: UIViewController {
             records = environment.libraryStore.recentlyPlayed(limit: 3)
             targetSection = records.isEmpty ? nil : .recentlyPlayed
             items = records.map { .recent($0.id) }
-            noResultsLabel.isHidden = true
+            contentUnavailableConfiguration = nil
         } else {
             records = environment.libraryStore.items(matching: trimmed)
             targetSection = .results
             items = records.map { .result($0.id) }
-            noResultsLabel.isHidden = !records.isEmpty
+            contentUnavailableConfiguration = records.isEmpty ? UIContentUnavailableConfiguration.search() : nil
         }
 
         let currentSnapshot = dataSource.snapshot()

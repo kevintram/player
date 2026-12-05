@@ -29,16 +29,13 @@ final class PlayerViewController: UIViewController {
     private let backdropBaseGradient = CAGradientLayer()
     private let backdropImageView = UIImageView()
     private let backdropScrimGradient = CAGradientLayer()
-    private let dismissButtonGlass = GlassFactory.makeGlassView(style: .regular, cornerRadius: 20, interactive: true)
     private let dismissButton = UIButton(type: .system)
-    private let moreButtonGlass = GlassFactory.makeGlassView(style: .regular, cornerRadius: 20, interactive: true)
     private let moreButton = UIButton(type: .system)
 
     let mediaContainer = UIView()
     let artworkShadowContainer = RoundedShadowContainerView(cornerRadius: 24)
     private let artworkTile = ArtworkTileView(cornerRadius: 24)
     private let videoView = VideoView()
-    private let pipButtonGlass = GlassFactory.makeGlassView(style: .clear, cornerRadius: 16, interactive: true)
     private let pipButton = UIButton(type: .system)
 
     private var audioPreferredWidthConstraint: NSLayoutConstraint?
@@ -59,7 +56,6 @@ final class PlayerViewController: UIViewController {
     )
     internal let skipForwardButton = TransportControlButton(style: .skip(seconds: 30, direction: .clockwise))
     let toolbarView = PlayerToolbarView()
-    private var routePickerView: AVRoutePickerView?
 
     private var pipController: AVPictureInPictureController?
     private var pipPossibleObservation: NSKeyValueObservation?
@@ -135,7 +131,6 @@ final class PlayerViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         isPlayerVisible = true
-        installAirPlayPickerIfNeeded()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -279,50 +274,44 @@ final class PlayerViewController: UIViewController {
     }
 
     private func setupTopBar() {
-        dismissButtonGlass.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(dismissButtonGlass)
-
-        let chevronConfig = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        dismissButton.setImage(UIImage(systemName: "chevron.down", withConfiguration: chevronConfig), for: .normal)
-        dismissButton.tintColor = ThemeColors.primaryInk
+        var dismissConfig = UIButton.Configuration.glass()
+        dismissConfig.image = UIImage(
+            systemName: "chevron.down",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        )
+        dismissConfig.cornerStyle = .capsule
+        dismissConfig.baseForegroundColor = ThemeColors.primaryInk
+        dismissButton.configuration = dismissConfig
         dismissButton.accessibilityLabel = "Close Player"
         dismissButton.addAction(UIAction { [weak self] _ in
             self?.dismiss(animated: true)
         }, for: .touchUpInside)
         dismissButton.translatesAutoresizingMaskIntoConstraints = false
-        dismissButtonGlass.contentView.addSubview(dismissButton)
+        view.addSubview(dismissButton)
 
-        moreButtonGlass.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(moreButtonGlass)
-
-        let moreConfig = UIImage.SymbolConfiguration(pointSize: 16, weight: .bold)
-        moreButton.setImage(UIImage(systemName: "ellipsis", withConfiguration: moreConfig), for: .normal)
-        moreButton.tintColor = ThemeColors.primaryInk
+        var moreConfig = UIButton.Configuration.glass()
+        moreConfig.image = UIImage(
+            systemName: "ellipsis",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .bold)
+        )
+        moreConfig.cornerStyle = .capsule
+        moreConfig.baseForegroundColor = ThemeColors.primaryInk
+        moreButton.configuration = moreConfig
         moreButton.showsMenuAsPrimaryAction = true
         moreButton.accessibilityLabel = "More Options"
         moreButton.translatesAutoresizingMaskIntoConstraints = false
-        moreButtonGlass.contentView.addSubview(moreButton)
+        view.addSubview(moreButton)
 
         NSLayoutConstraint.activate([
-            dismissButtonGlass.widthAnchor.constraint(equalToConstant: 40),
-            dismissButtonGlass.heightAnchor.constraint(equalToConstant: 40),
-            dismissButtonGlass.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
-            dismissButtonGlass.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            dismissButton.widthAnchor.constraint(equalToConstant: 40),
+            dismissButton.heightAnchor.constraint(equalToConstant: 40),
+            dismissButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+            dismissButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
 
-            dismissButton.topAnchor.constraint(equalTo: dismissButtonGlass.contentView.topAnchor),
-            dismissButton.leadingAnchor.constraint(equalTo: dismissButtonGlass.contentView.leadingAnchor),
-            dismissButton.trailingAnchor.constraint(equalTo: dismissButtonGlass.contentView.trailingAnchor),
-            dismissButton.bottomAnchor.constraint(equalTo: dismissButtonGlass.contentView.bottomAnchor),
-
-            moreButtonGlass.widthAnchor.constraint(equalToConstant: 40),
-            moreButtonGlass.heightAnchor.constraint(equalToConstant: 40),
-            moreButtonGlass.topAnchor.constraint(equalTo: dismissButtonGlass.topAnchor),
-            moreButtonGlass.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-
-            moreButton.topAnchor.constraint(equalTo: moreButtonGlass.contentView.topAnchor),
-            moreButton.leadingAnchor.constraint(equalTo: moreButtonGlass.contentView.leadingAnchor),
-            moreButton.trailingAnchor.constraint(equalTo: moreButtonGlass.contentView.trailingAnchor),
-            moreButton.bottomAnchor.constraint(equalTo: moreButtonGlass.contentView.bottomAnchor)
+            moreButton.widthAnchor.constraint(equalToConstant: 40),
+            moreButton.heightAnchor.constraint(equalToConstant: 40),
+            moreButton.topAnchor.constraint(equalTo: dismissButton.topAnchor),
+            moreButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16)
         ])
     }
 
@@ -344,18 +333,18 @@ final class PlayerViewController: UIViewController {
         videoView.translatesAutoresizingMaskIntoConstraints = false
         mediaContainer.addSubview(videoView)
 
-        pipButtonGlass.isHidden = true
-        pipButtonGlass.translatesAutoresizingMaskIntoConstraints = false
-        videoView.addSubview(pipButtonGlass)
-
-        pipButton.setImage(Self.pipEnterIcon, for: .normal)
-        pipButton.tintColor = .white
+        var pipConfig = UIButton.Configuration.clearGlass()
+        pipConfig.image = Self.pipEnterIcon
+        pipConfig.cornerStyle = .capsule
+        pipConfig.baseForegroundColor = .white
+        pipButton.configuration = pipConfig
+        pipButton.isHidden = true
         pipButton.accessibilityLabel = "Picture in Picture"
         pipButton.addAction(UIAction { [weak self] _ in
             self?.togglePictureInPicture()
         }, for: .touchUpInside)
         pipButton.translatesAutoresizingMaskIntoConstraints = false
-        pipButtonGlass.contentView.addSubview(pipButton)
+        videoView.addSubview(pipButton)
 
         let audioPreferredW = mediaContainer.widthAnchor.constraint(equalTo: view.widthAnchor, constant: -76)
         audioPreferredW.priority = .defaultHigh
@@ -375,7 +364,7 @@ final class PlayerViewController: UIViewController {
         videoAspectConstraint = videoAspect
 
         NSLayoutConstraint.activate([
-            mediaContainer.topAnchor.constraint(equalTo: dismissButtonGlass.bottomAnchor, constant: 20),
+            mediaContainer.topAnchor.constraint(equalTo: dismissButton.bottomAnchor, constant: 20),
             mediaContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             mediaContainer.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -32),
             mediaContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
@@ -398,15 +387,10 @@ final class PlayerViewController: UIViewController {
             videoView.trailingAnchor.constraint(equalTo: mediaContainer.trailingAnchor),
             videoView.bottomAnchor.constraint(equalTo: mediaContainer.bottomAnchor),
 
-            pipButtonGlass.topAnchor.constraint(equalTo: videoView.topAnchor, constant: 10),
-            pipButtonGlass.leadingAnchor.constraint(equalTo: videoView.leadingAnchor, constant: 10),
-            pipButtonGlass.widthAnchor.constraint(equalToConstant: 36),
-            pipButtonGlass.heightAnchor.constraint(equalToConstant: 32),
-
-            pipButton.topAnchor.constraint(equalTo: pipButtonGlass.contentView.topAnchor),
-            pipButton.leadingAnchor.constraint(equalTo: pipButtonGlass.contentView.leadingAnchor),
-            pipButton.trailingAnchor.constraint(equalTo: pipButtonGlass.contentView.trailingAnchor),
-            pipButton.bottomAnchor.constraint(equalTo: pipButtonGlass.contentView.bottomAnchor)
+            pipButton.topAnchor.constraint(equalTo: videoView.topAnchor, constant: 10),
+            pipButton.leadingAnchor.constraint(equalTo: videoView.leadingAnchor, constant: 10),
+            pipButton.widthAnchor.constraint(equalToConstant: 36),
+            pipButton.heightAnchor.constraint(equalToConstant: 32)
         ])
     }
 
@@ -430,30 +414,21 @@ final class PlayerViewController: UIViewController {
         updatePiPButtonState()
     }
 
-    private func installAirPlayPickerIfNeeded() {
-        guard routePickerView == nil else { return }
-        let picker = AVRoutePickerView()
-        picker.tintColor = ThemeColors.primaryInk
-        picker.activeTintColor = .systemBlue
-        picker.accessibilityLabel = "AirPlay"
-        picker.prioritizesVideoDevices = environment.playbackController.currentItem?.isVideo ?? false
-        routePickerView = picker
-        toolbarView.installAirPlayPicker(picker)
-    }
-
     private func updatePiPButtonState() {
         guard let pipController else {
             pipButton.isEnabled = false
-            pipButtonGlass.alpha = 0.45
+            pipButton.alpha = 0.45
             return
         }
         let isActive = pipController.isPictureInPictureActive
         let canToggle = isActive || pipController.isPictureInPicturePossible
         pipButton.isEnabled = canToggle
-        pipButtonGlass.alpha = canToggle ? 1.0 : 0.45
+        pipButton.alpha = canToggle ? 1.0 : 0.45
         if lastPiPIsActive != isActive {
             lastPiPIsActive = isActive
-            pipButton.setImage(isActive ? Self.pipExitIcon : Self.pipEnterIcon, for: .normal)
+            var config = pipButton.configuration ?? .clearGlass()
+            config.image = isActive ? Self.pipExitIcon : Self.pipEnterIcon
+            pipButton.configuration = config
             pipButton.accessibilityLabel = isActive ? "Exit Picture in Picture" : "Picture in Picture"
         }
     }
@@ -586,13 +561,6 @@ final class PlayerViewController: UIViewController {
         toolbarView.onUpNextTap = { [weak self] in
             self?.presentUpNextSheet()
         }
-        toolbarView.onAirPlayFallbackTap = { [weak self] in
-            guard let self else { return }
-            self.installAirPlayPickerIfNeeded()
-            if let button = self.routePickerView?.subviews.compactMap({ $0 as? UIButton }).first {
-                button.sendActions(for: .touchUpInside)
-            }
-        }
         toolbarView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(toolbarView)
 
@@ -665,10 +633,10 @@ final class PlayerViewController: UIViewController {
     private func updateMediaPresentation(isVideo: Bool, artworkFile: String?) {
         if lastRenderedIsVideo != isVideo {
             lastRenderedIsVideo = isVideo
-            routePickerView?.prioritizesVideoDevices = isVideo
+            toolbarView.routePickerView.prioritizesVideoDevices = isVideo
             artworkShadowContainer.isHidden = isVideo
             videoView.isHidden = !isVideo
-            pipButtonGlass.isHidden = !(isVideo && AVPictureInPictureController.isPictureInPictureSupported())
+            pipButton.isHidden = !(isVideo && AVPictureInPictureController.isPictureInPictureSupported())
 
             audioPreferredWidthConstraint?.isActive = !isVideo
             audioMaxWidthConstraint?.isActive = !isVideo
@@ -933,6 +901,7 @@ final class PlayerViewController: UIViewController {
                 largeDetent.backgroundEffect = blurEffect
             }
             sheet.detents = [mediumDetent, largeDetent]
+            sheet.delegate = upNextVC
             sheet.prefersGrabberVisible = true
             sheet.prefersScrollingExpandsWhenScrolledToEdge = true
         }

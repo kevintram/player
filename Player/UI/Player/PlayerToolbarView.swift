@@ -1,15 +1,15 @@
+import AVKit
 import UIKit
 
 final class PlayerToolbarView: UIView {
-    private let glassView = GlassFactory.makeGlassView(style: .regular, cornerRadius: 28, interactive: true)
+    private let glassView = GlassFactory.makeGlassView(style: .regular, interactive: true)
     let speedButton = UIButton(type: .system)
     let airPlayContainer = UIView()
-    private let airPlayFallbackButton = UIButton(type: .system)
+    let routePickerView = AVRoutePickerView()
     let upNextButton = UIButton(type: .system)
 
     var onSpeedTap: (() -> Void)?
     var onUpNextTap: (() -> Void)?
-    var onAirPlayFallbackTap: (() -> Void)?
 
     var isSpeedActive: Bool = false {
         didSet { updateSpeedStyle() }
@@ -32,28 +32,23 @@ final class PlayerToolbarView: UIView {
         glassView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(glassView)
 
-        speedButton.layer.cornerRadius = 22
-        speedButton.layer.cornerCurve = .continuous
-        speedButton.clipsToBounds = true
+        speedButton.cornerConfiguration = .capsule()
         speedButton.addAction(UIAction { [weak self] _ in
             self?.onSpeedTap?()
         }, for: .touchUpInside)
         speedButton.accessibilityLabel = "Playback Speed"
 
-        let airPlayConfig = UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
-        airPlayFallbackButton.setImage(UIImage(systemName: "airplayaudio", withConfiguration: airPlayConfig), for: .normal)
-        airPlayFallbackButton.tintColor = ThemeColors.primaryInk
-        airPlayFallbackButton.accessibilityLabel = "AirPlay"
-        airPlayFallbackButton.addAction(UIAction { [weak self] _ in
-            self?.onAirPlayFallbackTap?()
-        }, for: .touchUpInside)
-        airPlayFallbackButton.translatesAutoresizingMaskIntoConstraints = false
-        airPlayContainer.addSubview(airPlayFallbackButton)
+        routePickerView.tintColor = ThemeColors.primaryInk
+        routePickerView.activeTintColor = .systemBlue
+        routePickerView.accessibilityLabel = "AirPlay"
+        routePickerView.translatesAutoresizingMaskIntoConstraints = false
+        airPlayContainer.addSubview(routePickerView)
+        // Keep AVRoutePickerView square & centered so its internal AirPlay glyph never stretches.
         NSLayoutConstraint.activate([
-            airPlayFallbackButton.topAnchor.constraint(equalTo: airPlayContainer.topAnchor),
-            airPlayFallbackButton.leadingAnchor.constraint(equalTo: airPlayContainer.leadingAnchor),
-            airPlayFallbackButton.trailingAnchor.constraint(equalTo: airPlayContainer.trailingAnchor),
-            airPlayFallbackButton.bottomAnchor.constraint(equalTo: airPlayContainer.bottomAnchor)
+            routePickerView.centerXAnchor.constraint(equalTo: airPlayContainer.centerXAnchor),
+            routePickerView.centerYAnchor.constraint(equalTo: airPlayContainer.centerYAnchor),
+            routePickerView.widthAnchor.constraint(equalToConstant: 44),
+            routePickerView.heightAnchor.constraint(equalToConstant: 44)
         ])
 
         let listConfig = UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
@@ -107,22 +102,6 @@ final class PlayerToolbarView: UIView {
         updateSpeedStyle()
     }
 
-    func installAirPlayPicker(_ pickerView: UIView) {
-        airPlayFallbackButton.isHidden = true
-        for subview in airPlayContainer.subviews where subview !== airPlayFallbackButton {
-            subview.removeFromSuperview()
-        }
-        pickerView.translatesAutoresizingMaskIntoConstraints = false
-        airPlayContainer.addSubview(pickerView)
-        // Keep AVRoutePickerView square & centered so its internal AirPlay glyph never stretches.
-        NSLayoutConstraint.activate([
-            pickerView.centerXAnchor.constraint(equalTo: airPlayContainer.centerXAnchor),
-            pickerView.centerYAnchor.constraint(equalTo: airPlayContainer.centerYAnchor),
-            pickerView.widthAnchor.constraint(equalToConstant: 44),
-            pickerView.heightAnchor.constraint(equalToConstant: 44)
-        ])
-    }
-
     private func updateSpeedStyle() {
         var config = UIButton.Configuration.plain()
         config.image = UIImage(
@@ -133,7 +112,7 @@ final class PlayerToolbarView: UIView {
         config.imagePadding = 6
         config.baseForegroundColor = isSpeedActive ? ThemeColors.invertedInk : ThemeColors.primaryInk
         config.background.backgroundColor = isSpeedActive ? ThemeColors.invertedBackground : .clear
-        config.background.cornerRadius = 22
+        config.cornerStyle = .capsule
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
             out.font = .monospacedDigitSystemFont(ofSize: 15, weight: .bold)

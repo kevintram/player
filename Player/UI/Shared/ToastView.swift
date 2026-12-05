@@ -1,7 +1,7 @@
 import UIKit
 
 final class ToastView: UIView {
-    private static let toastTag = 98_421
+    @MainActor private static weak var activeToast: ToastView?
 
     private let glassView: UIVisualEffectView
     private let badgeView = UIView()
@@ -10,9 +10,8 @@ final class ToastView: UIView {
     private var dismissTask: Task<Void, Never>?
 
     init(message: String) {
-        self.glassView = GlassFactory.makeGlassView(style: .regular, cornerRadius: 22)
+        self.glassView = GlassFactory.makeGlassView(style: .regular)
         super.init(frame: .zero)
-        tag = Self.toastTag
         setup(message: message)
     }
 
@@ -79,12 +78,14 @@ final class ToastView: UIView {
         above anchor: NSLayoutYAxisAnchor? = nil,
         bottomOffset: CGFloat = 14
     ) {
-        if let existing = container.viewWithTag(toastTag) as? ToastView {
+        if let existing = activeToast {
             existing.dismissTask?.cancel()
             existing.removeFromSuperview()
+            activeToast = nil
         }
 
         let toast = ToastView(message: message)
+        activeToast = toast
         toast.translatesAutoresizingMaskIntoConstraints = false
         toast.alpha = 0
         toast.transform = CGAffineTransform(translationX: 0, y: 12)
@@ -113,6 +114,9 @@ final class ToastView: UIView {
                 toast.transform = CGAffineTransform(translationX: 0, y: 8)
             }, completion: { _ in
                 toast.removeFromSuperview()
+                if activeToast === toast {
+                    activeToast = nil
+                }
             })
         }
     }

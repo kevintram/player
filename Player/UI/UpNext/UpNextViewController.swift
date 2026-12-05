@@ -11,7 +11,6 @@ final class UpNextViewController: UIViewController {
     private var dataSource: UICollectionViewDiffableDataSource<Section, UUID>!
     private let headerStack = UIStackView()
     private let clearButton = UIButton(type: .system)
-    private let emptyLabel = UILabel()
     private var lastRenderedEntries: [UUID: QueueItemRecord] = [:]
 
     var onSelectEntry: ((QueueItemRecord) -> Void)?
@@ -32,8 +31,8 @@ final class UpNextViewController: UIViewController {
         setupBackdrop()
         setupHeader()
         setupCollectionView()
-        setupEmptyState()
         configureDataSource()
+        updateScrimAlpha(for: sheetPresentationController?.selectedDetentIdentifier)
 
         Task { @MainActor [weak self] in
             await self?.environment.queueStore.reload()
@@ -67,19 +66,9 @@ final class UpNextViewController: UIViewController {
         ])
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        let windowHeight = view.window?.bounds.height ?? 0
-        let targetAlpha: CGFloat
-        if windowHeight > 0 {
-            let progress = min(max((view.bounds.height - windowHeight * 0.56) / (windowHeight * 0.28), 0), 1)
-            targetAlpha = Self.mediumScrimAlpha + progress * (Self.expandedScrimAlpha - Self.mediumScrimAlpha)
-        } else {
-            targetAlpha = Self.mediumScrimAlpha
-        }
-        if abs(backdropScrimView.alpha - targetAlpha) > 0.001 {
-            backdropScrimView.alpha = targetAlpha
-        }
+    private func updateScrimAlpha(for detentIdentifier: UISheetPresentationController.Detent.Identifier?) {
+        let isExpanded = detentIdentifier == .large
+        backdropScrimView.alpha = isExpanded ? Self.expandedScrimAlpha : Self.mediumScrimAlpha
     }
 
     override func updateProperties() {
@@ -171,24 +160,6 @@ final class UpNextViewController: UIViewController {
         ])
     }
 
-    private func setupEmptyState() {
-        emptyLabel.text = "Nothing queued up next."
-        emptyLabel.font = UIFontMetrics(forTextStyle: .body).scaledFont(
-            for: .systemFont(ofSize: 16, weight: .regular)
-        )
-        emptyLabel.adjustsFontForContentSizeCategory = true
-        emptyLabel.textColor = ThemeColors.secondaryInk
-        emptyLabel.textAlignment = .center
-        emptyLabel.isHidden = true
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(emptyLabel)
-
-        NSLayoutConstraint.activate([
-            emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor)
-        ])
-    }
-
     private func configureDataSource() {
         let cellRegistration = UICollectionView.CellRegistration<UpNextCell, UUID> { [weak self] cell, _, entryID in
             guard let self,
@@ -217,7 +188,18 @@ final class UpNextViewController: UIViewController {
 
     private func applyEntries(_ entries: [QueueItemRecord]) {
         clearButton.isHidden = entries.isEmpty
-        emptyLabel.isHidden = !entries.isEmpty
+        if entries.isEmpty {
+            var config = UIContentUnavailableConfiguration.empty()
+            config.secondaryText = "Nothing queued up next."
+            config.secondaryTextProperties.color = ThemeColors.secondaryInk
+            if let existing = collectionView.backgroundView as? UIContentUnavailableView {
+                existing.configuration = config
+            } else {
+                collectionView.backgroundView = UIContentUnavailableView(configuration: config)
+            }
+        } else {
+            collectionView.backgroundView = nil
+        }
 
         let ids = entries.map(\.entryID)
         let currentSnapshot = dataSource.snapshot()
@@ -246,6 +228,17 @@ final class UpNextViewController: UIViewController {
         }
 
         lastRenderedEntries = newMap
+    }
+}
+
+extension UpNextViewController: UISheetPresentationControllerDelegate {
+    func sheetPresentationControllerDidChangeSelectedDetentIdentifier(
+        _ sheetPresentationController: UISheetPresentationController
+    ) {
+        let detent = sheetPresentationController.selectedDetentIdentifier
+        sheetPresentationController.animateChanges {
+            self.updateScrimAlpha(for: detent)
+        }
     }
 }
 

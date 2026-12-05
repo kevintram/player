@@ -124,9 +124,27 @@ final class PlayingBarsView: UIView {
         layoutBars(animated: animated)
     }
 
+    @MainActor
+    private final class DisplayLinkProxy: NSObject {
+        weak var target: PlayingBarsView?
+
+        init(target: PlayingBarsView) {
+            self.target = target
+        }
+
+        @objc func tick(_ link: CADisplayLink) {
+            guard let target else {
+                link.invalidate()
+                return
+            }
+            target.step(link)
+        }
+    }
+
     private func startDisplayLink() {
         guard displayLink == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+        let proxy = DisplayLinkProxy(target: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -135,10 +153,14 @@ final class PlayingBarsView: UIView {
 
     private func stopDisplayLink() {
         guard let link = displayLink else { return }
-        // The run loop retains the link and the link retains `self`, so invalidating here also breaks that cycle.
         link.invalidate()
         displayLink = nil
         levelMeter?.removeConsumer()
+    }
+
+    isolated deinit {
+        stopDisplayLink()
+        NotificationCenter.default.removeObserver(self)
     }
 
     @objc private func step(_ link: CADisplayLink) {

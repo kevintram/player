@@ -46,6 +46,7 @@ final class PlayPillView: UIView {
 
     private func setupViews() {
         backgroundColor = ThemeColors.pillBackground
+        cornerConfiguration = .capsule()
         isUserInteractionEnabled = false
 
         playIcon.image = UIImage(
@@ -101,10 +102,10 @@ final class PlayPillView: UIView {
         bars.isOnScreen = isOnScreen
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        // Stays a capsule as Dynamic Type grows the pill.
-        layer.cornerRadius = bounds.height / 2
+    func resetForReuse() {
+        bars.isOnScreen = false
+        bars.state = .paused
+        bars.levelMeter = nil
     }
 
     func configure(with item: MediaItemRecord, rowState: NowPlayingRowState, levelMeter: AudioLevelMeter?) {

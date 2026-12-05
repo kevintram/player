@@ -6,6 +6,8 @@ enum ImportErrorAlert {
         let message: String
     }
 
+    private static let maxRetryAttempts = 10
+
     static func content(for failures: [ImportFailure]) -> Content? {
         guard !failures.isEmpty else { return nil }
         if failures.count == 1, let first = failures.first {
@@ -30,32 +32,36 @@ enum ImportErrorAlert {
     @MainActor
     static func present(for failures: [ImportFailure], from presenter: UIViewController) {
         guard let content = content(for: failures) else { return }
-        present(content: content, from: presenter)
+        present(content: content, from: presenter, attempt: 0)
     }
 
     @MainActor
-    private static func present(content: Content, from presenter: UIViewController) {
+    private static func present(content: Content, from presenter: UIViewController, attempt: Int) {
+        guard attempt < maxRetryAttempts, presenter.viewIfLoaded?.window != nil else { return }
         let target = topMostController(from: presenter)
 
         // If a picker/sheet is currently dismissing or presenting, wait for its transition to finish so the alert is never dropped.
+        let transitioningController: UIViewController?
         if let presented = target.presentedViewController, presented.isBeingDismissed {
-            if let coordinator = presented.transitionCoordinator {
-                coordinator.animate(alongsideTransition: nil) { _ in
-                    present(content: content, from: presenter)
-                }
-            } else {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(200))
-                    present(content: content, from: presenter)
-                }
-            }
-            return
+            transitioningController = presented
+        } else if target.isBeingPresented || target.isBeingDismissed {
+            transitioningController = target
+        } else {
+            transitioningController = nil
         }
 
-        if target.isBeingPresented || target.isBeingDismissed {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(200))
-                present(content: content, from: presenter)
+        if let transitioningController {
+            if let coordinator = transitioningController.transitionCoordinator {
+                coordinator.animate(alongsideTransition: nil) { [weak presenter] _ in
+                    guard let presenter else { return }
+                    present(content: content, from: presenter, attempt: attempt + 1)
+                }
+            } else {
+                Task { @MainActor [weak presenter] in
+                    try? await Task.sleep(for: .milliseconds(200))
+                    guard let presenter else { return }
+                    present(content: content, from: presenter, attempt: attempt + 1)
+                }
             }
             return
         }

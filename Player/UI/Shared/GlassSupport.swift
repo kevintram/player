@@ -54,15 +54,17 @@ enum GlassFactory {
     @MainActor
     static func makeGlassView(
         style: UIGlassEffect.Style = .regular,
-        cornerRadius: CGFloat,
+        cornerRadius: CGFloat? = nil,
         interactive: Bool = false
     ) -> UIVisualEffectView {
         let effect = UIGlassEffect(style: style)
         effect.isInteractive = interactive
         let view = UIVisualEffectView(effect: effect)
-        view.layer.cornerRadius = cornerRadius
-        view.layer.cornerCurve = .continuous
-        view.clipsToBounds = true
+        if let cornerRadius {
+            view.cornerConfiguration = .uniformCorners(radius: .fixed(cornerRadius))
+        } else {
+            view.cornerConfiguration = .capsule()
+        }
         return view
     }
 }
