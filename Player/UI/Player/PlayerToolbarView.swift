@@ -5,7 +5,8 @@ final class PlayerToolbarView: UIView {
     private let glassView = GlassFactory.makeGlassView(style: .regular, interactive: true)
     let speedButton = UIButton(type: .system)
     let airPlayContainer = UIView()
-    let routePickerView = AVRoutePickerView()
+    private let airPlayPlaceholderView = UIImageView()
+    private(set) var routePickerView: AVRoutePickerView?
     let upNextButton = UIButton(type: .system)
 
     var onSpeedTap: (() -> Void)?
@@ -38,17 +39,17 @@ final class PlayerToolbarView: UIView {
         }, for: .touchUpInside)
         speedButton.accessibilityLabel = "Playback Speed"
 
-        routePickerView.tintColor = ThemeColors.primaryInk
-        routePickerView.activeTintColor = .systemBlue
-        routePickerView.accessibilityLabel = "AirPlay"
-        routePickerView.translatesAutoresizingMaskIntoConstraints = false
-        airPlayContainer.addSubview(routePickerView)
-        // Keep AVRoutePickerView square & centered so its internal AirPlay glyph never stretches.
+        let airPlayConfig = UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
+        airPlayPlaceholderView.image = UIImage(systemName: "airplayaudio", withConfiguration: airPlayConfig)
+        airPlayPlaceholderView.tintColor = ThemeColors.primaryInk
+        airPlayPlaceholderView.contentMode = .center
+        airPlayPlaceholderView.translatesAutoresizingMaskIntoConstraints = false
+        airPlayContainer.addSubview(airPlayPlaceholderView)
         NSLayoutConstraint.activate([
-            routePickerView.centerXAnchor.constraint(equalTo: airPlayContainer.centerXAnchor),
-            routePickerView.centerYAnchor.constraint(equalTo: airPlayContainer.centerYAnchor),
-            routePickerView.widthAnchor.constraint(equalToConstant: 44),
-            routePickerView.heightAnchor.constraint(equalToConstant: 44)
+            airPlayPlaceholderView.centerXAnchor.constraint(equalTo: airPlayContainer.centerXAnchor),
+            airPlayPlaceholderView.centerYAnchor.constraint(equalTo: airPlayContainer.centerYAnchor),
+            airPlayPlaceholderView.widthAnchor.constraint(equalToConstant: 44),
+            airPlayPlaceholderView.heightAnchor.constraint(equalToConstant: 44)
         ])
 
         let listConfig = UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
@@ -91,6 +92,29 @@ final class PlayerToolbarView: UIView {
         ])
 
         updateSpeedStyle()
+    }
+
+    func installAirPlayPickerIfNeeded(prioritizesVideoDevices: Bool) {
+        if let existing = routePickerView {
+            existing.prioritizesVideoDevices = prioritizesVideoDevices
+            return
+        }
+        let picker = AVRoutePickerView()
+        picker.tintColor = ThemeColors.primaryInk
+        picker.activeTintColor = .systemBlue
+        picker.accessibilityLabel = "AirPlay"
+        picker.prioritizesVideoDevices = prioritizesVideoDevices
+        picker.translatesAutoresizingMaskIntoConstraints = false
+        airPlayPlaceholderView.isHidden = true
+        airPlayContainer.addSubview(picker)
+        // Keep AVRoutePickerView square & centered so its internal AirPlay glyph never stretches.
+        NSLayoutConstraint.activate([
+            picker.centerXAnchor.constraint(equalTo: airPlayContainer.centerXAnchor),
+            picker.centerYAnchor.constraint(equalTo: airPlayContainer.centerYAnchor),
+            picker.widthAnchor.constraint(equalToConstant: 44),
+            picker.heightAnchor.constraint(equalToConstant: 44)
+        ])
+        routePickerView = picker
     }
 
     func setSpeed(_ speed: Double) {

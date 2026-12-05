@@ -131,6 +131,9 @@ final class PlayerViewController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         isPlayerVisible = true
+        toolbarView.installAirPlayPickerIfNeeded(
+            prioritizesVideoDevices: environment.playbackController.currentItem?.isVideo ?? false
+        )
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -633,7 +636,7 @@ final class PlayerViewController: UIViewController {
     private func updateMediaPresentation(isVideo: Bool, artworkFile: String?) {
         if lastRenderedIsVideo != isVideo {
             lastRenderedIsVideo = isVideo
-            toolbarView.routePickerView.prioritizesVideoDevices = isVideo
+            toolbarView.routePickerView?.prioritizesVideoDevices = isVideo
             artworkShadowContainer.isHidden = isVideo
             videoView.isHidden = !isVideo
             pipButton.isHidden = !(isVideo && AVPictureInPictureController.isPictureInPictureSupported())
