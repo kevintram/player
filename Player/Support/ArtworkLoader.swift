@@ -26,8 +26,7 @@ final class ArtworkLoader {
     }
 
     private struct InFlightEntry {
-        let token: UUID
-        let generation: UInt64
+        let id: UInt64
         let task: Task<UIImage?, Never>
         var isPrefetchOnly: Bool
     }
@@ -36,8 +35,7 @@ final class ArtworkLoader {
     private let cache = NSCache<NSString, UIImage>()
     private let backdropCache = NSCache<NSString, BackdropBox>()
     private var inFlight: [String: InFlightEntry] = [:]
-    private var evictionGenerations: [String: UInt64] = [:]
-    private var missingFilenames = Set<String>()
+    private var nextDecodeID: UInt64 = 0
 
     init(fileStore: any FileStoreProtocol) {
         self.fileStore = fileStore
@@ -65,17 +63,10 @@ final class ArtworkLoader {
         return cache.object(forKey: key as NSString)
     }
 
-    func isKnownMissing(filename: String) -> Bool {
-        missingFilenames.contains(filename)
-    }
-
     func loadImage(for filename: String, bucket: SizeBucket = .large) async -> UIImage? {
         let key = Self.cacheKey(for: filename, bucket: bucket)
         if let cached = cache.object(forKey: key as NSString) {
             return cached
-        }
-        if missingFilenames.contains(filename) {
-            return nil
         }
 
         // Adopt any in-flight decode (including a prefetch task, promoting it so cancelPrefetch won't cancel it).
@@ -94,9 +85,7 @@ final class ArtworkLoader {
     func prefetch(filenames: [String], bucket: SizeBucket = .thumbnail) {
         for filename in filenames {
             let key = Self.cacheKey(for: filename, bucket: bucket)
-            if cache.object(forKey: key as NSString) != nil
-                || missingFilenames.contains(filename)
-                || inFlight[key] != nil {
+            if cache.object(forKey: key as NSString) != nil || inFlight[key] != nil {
                 continue
             }
             _ = startDecode(filename: filename, bucket: bucket, key: key, isPrefetchOnly: true)
@@ -113,7 +102,6 @@ final class ArtworkLoader {
     }
 
     func evict(filename: String) {
-        evictionGenerations[filename, default: 0] &+= 1
         for bucket in SizeBucket.allCases {
             let key = Self.cacheKey(for: filename, bucket: bucket)
             cache.removeObject(forKey: key as NSString)
@@ -122,7 +110,6 @@ final class ArtworkLoader {
             }
         }
         backdropCache.removeObject(forKey: filename as NSString)
-        missingFilenames.remove(filename)
     }
 
     private func startDecode(
@@ -131,43 +118,37 @@ final class ArtworkLoader {
         key: String,
         isPrefetchOnly: Bool
     ) -> InFlightEntry {
-        let token = UUID()
-        let generation = evictionGenerations[filename, default: 0]
+        nextDecodeID &+= 1
+        let decodeID = nextDecodeID
         let url = fileStore.artworkURL(for: filename)
         let maxPixels = bucket.maxPixelSize
         let priority: TaskPriority = isPrefetchOnly ? .utility : .userInitiated
 
-        let decodeTask = Task.detached(priority: priority) { () -> UIImage? in
-            guard !Task.isCancelled else { return nil }
-            return Self.decodeThumbnail(at: url, maxPixelSize: maxPixels)
-        }
+        let task = Task<UIImage?, Never> { @MainActor [weak self] in
+            let detached = Task.detached(priority: priority) { () -> UIImage? in
+                guard !Task.isCancelled else { return nil }
+                return Self.decodeThumbnail(at: url, maxPixelSize: maxPixels)
+            }
+            let image = await withTaskCancellationHandler {
+                await detached.value
+            } onCancel: {
+                detached.cancel()
+            }
 
-        let entry = InFlightEntry(
-            token: token,
-            generation: generation,
-            task: decodeTask,
-            isPrefetchOnly: isPrefetchOnly
-        )
-        inFlight[key] = entry
-
-        Task { @MainActor [weak self] in
-            let image = await decodeTask.value
-            guard let self else { return }
-            if self.inFlight[key]?.token == token {
+            guard let self else { return image }
+            let isStillCurrent = self.inFlight[key]?.id == decodeID
+            if isStillCurrent {
                 self.inFlight.removeValue(forKey: key)
             }
-            // Ignore completions that were cancelled or invalidated by an intervening evict().
-            guard !decodeTask.isCancelled,
-                  self.evictionGenerations[filename, default: 0] == generation else {
-                return
-            }
+            guard !Task.isCancelled, isStillCurrent else { return nil }
             if let image {
                 self.cache.setObject(image, forKey: key as NSString, cost: Self.decodedByteCost(of: image))
-            } else {
-                self.missingFilenames.insert(filename)
             }
+            return image
         }
 
+        let entry = InFlightEntry(id: decodeID, task: task, isPrefetchOnly: isPrefetchOnly)
+        inFlight[key] = entry
         return entry
     }
 
@@ -176,23 +157,23 @@ final class ArtworkLoader {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
             return nil
         }
-        let thumbOptions: [CFString: Any] = [
+        let thumbnailOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
             return nil
         }
-        return UIImage(cgImage: cgImage, scale: 1, orientation: .up)
+        return UIImage(cgImage: cgImage)
     }
 
-    private static func decodedByteCost(of image: UIImage) -> Int {
-        if let cgImage = image.cgImage {
-            return max(cgImage.bytesPerRow * cgImage.height, 1)
+    private nonisolated static func decodedByteCost(of image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
         }
-        let pixels = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
-        return max(pixels, 1)
+        let pixels = Int(image.size.width * image.scale) * Int(image.size.height * image.scale)
+        return max(1, pixels * 4)
     }
 }

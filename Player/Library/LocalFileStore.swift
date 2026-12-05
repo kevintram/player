@@ -194,18 +194,36 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
             return .imported(relativePath: relativePath, fingerprint: fingerprint)
         }
 
-        let callerPriority = Task.currentPriority
-        return try await runOnIOQueue { isCancelled, registerCoordinator in
-            try self.coordinatedImportIntoDocumentsSync(
+        // 1. Hash under a short coordinated read first so duplicates never waste disk I/O or fail on storage space.
+        let fingerprint = try await runOnIOQueue { isCancelled, registerCoordinator in
+            try self.coordinateReading(
+                at: sourceURL,
+                filename: sanitized,
+                isCancelled: isCancelled,
+                registerCoordinator: registerCoordinator
+            ) { coordinatedURL in
+                try self.hashFile(at: coordinatedURL)
+            }
+        }
+        try Task.checkCancellation()
+
+        // 2. Check dedupe purely in async Swift (no DispatchSemaphore, full structured cancellation).
+        guard await shouldImport(fingerprint) else {
+            return .duplicate(fingerprint: fingerprint)
+        }
+        try Task.checkCancellation()
+
+        // 3. Stage/clone and atomically move into Documents/.
+        let relativePath = try await runOnIOQueue { isCancelled, registerCoordinator in
+            try self.copyIntoDocumentsSync(
                 from: sourceURL,
                 sanitizedFilename: sanitized,
-                callerPriority: callerPriority,
                 isCancelled: isCancelled,
                 registerCoordinator: registerCoordinator,
-                shouldImport: shouldImport,
                 onProgress: onProgress
             )
         }
+        return .imported(relativePath: relativePath, fingerprint: fingerprint)
     }
 
     func moveIncomingToDocuments(from incomingURL: URL) async throws -> String {
@@ -363,12 +381,13 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         }
     }
 
-    private func computeFingerprintSync(
-        for url: URL,
+    private func coordinateReading<T>(
+        at url: URL,
+        filename: String,
         isCancelled: @Sendable () -> Bool,
-        registerCoordinator: @Sendable (CoordinatorCancelBox?) -> Void
-    ) throws -> String {
-        let filename = url.lastPathComponent
+        registerCoordinator: @Sendable (CoordinatorCancelBox?) -> Void,
+        _ body: (URL) throws -> T
+    ) throws -> T {
         let needsAccess = url.startAccessingSecurityScopedResource()
         defer {
             if needsAccess {
@@ -377,7 +396,7 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         }
 
         var coordinatorError: NSError?
-        var result: Result<String, Error>?
+        var result: Result<T, Error>?
 
         let coordinator = NSFileCoordinator(filePresenter: nil)
         registerCoordinator(CoordinatorCancelBox(coordinator))
@@ -385,7 +404,7 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
             result = Result {
                 if isCancelled() { throw CancellationError() }
-                return try self.hashFile(at: coordinatedURL)
+                return try body(coordinatedURL)
             }
         }
 
@@ -397,12 +416,27 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         }
 
         switch result {
-        case .success(let fingerprint):
-            return fingerprint
+        case .success(let value):
+            return value
         case .failure(let error):
             throw classifyError(error, filename: filename)
         case .none:
             throw FileStoreError.unreadableFile(filename)
+        }
+    }
+
+    private func computeFingerprintSync(
+        for url: URL,
+        isCancelled: @Sendable () -> Bool,
+        registerCoordinator: @Sendable (CoordinatorCancelBox?) -> Void
+    ) throws -> String {
+        try coordinateReading(
+            at: url,
+            filename: url.lastPathComponent,
+            isCancelled: isCancelled,
+            registerCoordinator: registerCoordinator
+        ) { coordinatedURL in
+            try self.hashFile(at: coordinatedURL)
         }
     }
 
@@ -456,123 +490,41 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         registerCoordinator: @Sendable (CoordinatorCancelBox?) -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
     ) throws -> String {
-        let needsAccess = sourceURL.startAccessingSecurityScopedResource()
-        defer {
-            if needsAccess {
-                sourceURL.stopAccessingSecurityScopedResource()
+        try coordinateReading(
+            at: sourceURL,
+            filename: sanitizedFilename,
+            isCancelled: isCancelled,
+            registerCoordinator: registerCoordinator
+        ) { coordinatedURL in
+            let stagingURL = try self.stageCloneOrStreamCopy(
+                from: coordinatedURL,
+                sanitizedFilename: sanitizedFilename,
+                isCancelled: isCancelled,
+                onProgress: onProgress
+            )
+            var moved = false
+            defer {
+                if !moved {
+                    try? FileManager.default.removeItem(at: stagingURL)
+                }
             }
-        }
-
-        var coordinatorError: NSError?
-        var copyResult: Result<String, Error>?
-
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        registerCoordinator(CoordinatorCancelBox(coordinator))
-        defer { registerCoordinator(nil) }
-        coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinatorError) { coordinatedURL in
-            copyResult = Result {
-                try self.cloneOrStreamCopy(
-                    from: coordinatedURL,
-                    sanitizedFilename: sanitizedFilename,
-                    isCancelled: isCancelled,
-                    onProgress: onProgress
-                )
-            }
-        }
-
-        if isCancelled() {
-            throw CancellationError()
-        }
-        if let coordinatorError {
-            throw classifyError(coordinatorError, filename: sanitizedFilename)
-        }
-
-        switch copyResult {
-        case .success(let relativePath):
-            return relativePath
-        case .failure(let error):
-            throw classifyError(error, filename: sanitizedFilename)
-        case .none:
-            throw FileStoreError.unreadableFile(sanitizedFilename)
+            let finalFilename = try self.moveAtomicallyIntoDocuments(
+                from: stagingURL,
+                preferredFilename: sanitizedFilename,
+                isCancelled: isCancelled
+            )
+            moved = true
+            onProgress(1.0)
+            return finalFilename
         }
     }
 
-    private func coordinatedImportIntoDocumentsSync(
-        from sourceURL: URL,
-        sanitizedFilename: String,
-        callerPriority: TaskPriority,
-        isCancelled: @Sendable () -> Bool,
-        registerCoordinator: @Sendable (CoordinatorCancelBox?) -> Void,
-        shouldImport: @escaping @Sendable (String) async -> Bool,
-        onProgress: @escaping @Sendable (Double) -> Void
-    ) throws -> FileImportDisposition {
-        let needsAccess = sourceURL.startAccessingSecurityScopedResource()
-        defer {
-            if needsAccess {
-                sourceURL.stopAccessingSecurityScopedResource()
-            }
-        }
-
-        var coordinatorError: NSError?
-        var importResult: Result<FileImportDisposition, Error>?
-
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        registerCoordinator(CoordinatorCancelBox(coordinator))
-        defer { registerCoordinator(nil) }
-        coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinatorError) { coordinatedURL in
-            importResult = Result {
-                if isCancelled() { throw CancellationError() }
-                let fingerprint = try self.hashFile(at: coordinatedURL)
-                if isCancelled() { throw CancellationError() }
-
-                // Bridge async dedupe check from the dedicated concurrent ioQueue (never the cooperative pool).
-                let sem = DispatchSemaphore(value: 0)
-                let decision = Mutex(false)
-                Task(priority: callerPriority) {
-                    let allowed = await shouldImport(fingerprint)
-                    decision.withLock { $0 = allowed }
-                    sem.signal()
-                }
-                sem.wait()
-
-                guard decision.withLock({ $0 }) else {
-                    return .duplicate(fingerprint: fingerprint)
-                }
-                if isCancelled() { throw CancellationError() }
-
-                let relativePath = try self.cloneOrStreamCopy(
-                    from: coordinatedURL,
-                    sanitizedFilename: sanitizedFilename,
-                    isCancelled: isCancelled,
-                    onProgress: onProgress
-                )
-                return .imported(relativePath: relativePath, fingerprint: fingerprint)
-            }
-        }
-
-        if isCancelled() {
-            throw CancellationError()
-        }
-        if let coordinatorError {
-            throw classifyError(coordinatorError, filename: sanitizedFilename)
-        }
-
-        switch importResult {
-        case .success(let disposition):
-            return disposition
-        case .failure(let error):
-            throw classifyError(error, filename: sanitizedFilename)
-        case .none:
-            throw FileStoreError.unreadableFile(sanitizedFilename)
-        }
-    }
-
-    private func cloneOrStreamCopy(
+    private func stageCloneOrStreamCopy(
         from sourceURL: URL,
         sanitizedFilename: String,
         isCancelled: @Sendable () -> Bool,
         onProgress: @escaping @Sendable (Double) -> Void
-    ) throws -> String {
+    ) throws -> URL {
         if isCancelled() { throw CancellationError() }
         let fm = FileManager.default
         let resolvedSource = sourceURL.resolvingSymlinksInPath()
@@ -594,25 +546,15 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
             }
         }
         if cloned {
-            var movedToDocuments = false
-            defer {
-                if !movedToDocuments {
-                    try? fm.removeItem(at: cloneStagingURL)
-                }
+            if isCancelled() {
+                try? fm.removeItem(at: cloneStagingURL)
+                throw CancellationError()
             }
-            if isCancelled() { throw CancellationError() }
             normalizeClonedFileAttributes(at: cloneStagingURL)
-            let finalFilename = try moveAtomicallyIntoDocuments(
-                from: cloneStagingURL,
-                preferredFilename: sanitizedFilename,
-                isCancelled: isCancelled
-            )
-            movedToDocuments = true
-            onProgress(1.0)
-            return finalFilename
+            return cloneStagingURL
         }
 
-        return try stagedStreamCopy(
+        return try stageStreamCopy(
             from: resolvedSource,
             sanitizedFilename: sanitizedFilename,
             isCancelled: isCancelled,
@@ -641,6 +583,35 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         isCancelled: @Sendable () -> Bool,
         onProgress: @escaping @Sendable (Double) -> Void
     ) throws -> String {
+        let stagingURL = try stageStreamCopy(
+            from: sourceURL,
+            sanitizedFilename: sanitizedFilename,
+            isCancelled: isCancelled,
+            onProgress: onProgress
+        )
+        var moved = false
+        defer {
+            if !moved {
+                try? FileManager.default.removeItem(at: stagingURL)
+            }
+        }
+        if isCancelled() { throw CancellationError() }
+        let finalFilename = try moveAtomicallyIntoDocuments(
+            from: stagingURL,
+            preferredFilename: sanitizedFilename,
+            isCancelled: isCancelled
+        )
+        moved = true
+        onProgress(1.0)
+        return finalFilename
+    }
+
+    private func stageStreamCopy(
+        from sourceURL: URL,
+        sanitizedFilename: String,
+        isCancelled: @Sendable () -> Bool,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) throws -> URL {
         let fm = FileManager.default
         let resolvedSource = sourceURL.resolvingSymlinksInPath()
         let reader = try FileHandle(forReadingFrom: resolvedSource)
@@ -664,9 +635,9 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
             throw FileStoreError.unreadableFile(sanitizedFilename)
         }
 
-        var movedToDocuments = false
+        var completed = false
         defer {
-            if !movedToDocuments {
+            if !completed {
                 try? fm.removeItem(at: stagingURL)
             }
         }
@@ -698,14 +669,8 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         }
 
         if isCancelled() { throw CancellationError() }
-        let finalFilename = try moveAtomicallyIntoDocuments(
-            from: stagingURL,
-            preferredFilename: sanitizedFilename,
-            isCancelled: isCancelled
-        )
-        movedToDocuments = true
-        onProgress(1.0)
-        return finalFilename
+        completed = true
+        return stagingURL
     }
 
     private func moveIncomingToDocumentsSync(
@@ -729,13 +694,12 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
         preferredFilename: String,
         isCancelled: @Sendable () -> Bool = { false }
     ) throws -> String {
-        enum MoveAttempt {
-            case moved(String)
-            case crossDevice
-        }
-
-        let firstTry: MoveAttempt = try reservationMutex.withLock { _ in
-            try moveSameVolumeWithUniqueName(from: sourceURL, preferredFilename: preferredFilename)
+        let firstTry: UniqueMoveOutcome = try reservationMutex.withLock { _ in
+            try FileStagingSupport.moveToUniqueDestination(
+                from: sourceURL,
+                in: documentsURL,
+                preferredFilename: preferredFilename
+            )
         }
 
         switch firstTry {
@@ -758,7 +722,12 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
             normalizeClonedFileAttributes(at: stagingURL)
 
             let finalName: String = try reservationMutex.withLock { _ in
-                switch try moveSameVolumeWithUniqueName(from: stagingURL, preferredFilename: preferredFilename) {
+                switch try FileStagingSupport.moveToUniqueDestination(
+                    from: stagingURL,
+                    in: documentsURL,
+                    preferredFilename: preferredFilename,
+                    fileManager: fm
+                ) {
                 case .moved(let name):
                     return name
                 case .crossDevice:
@@ -768,35 +737,6 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
             movedStaging = true
             try? fm.removeItem(at: sourceURL)
             return finalName
-        }
-
-        func moveSameVolumeWithUniqueName(from src: URL, preferredFilename: String) throws -> MoveAttempt {
-            let fm = FileManager.default
-            let baseURL = documentsURL.appendingPathComponent(preferredFilename)
-            let stem = baseURL.deletingPathExtension().lastPathComponent
-            let ext = baseURL.pathExtension
-
-            var attempt = 1
-            while attempt <= 1000 {
-                let candidateName: String
-                if attempt == 1 {
-                    candidateName = preferredFilename
-                } else {
-                    candidateName = ext.isEmpty ? "\(stem) \(attempt)" : "\(stem) \(attempt).\(ext)"
-                }
-                let destinationURL = documentsURL.appendingPathComponent(candidateName)
-
-                do {
-                    try fm.moveItem(at: src, to: destinationURL)
-                    return .moved(candidateName)
-                } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
-                    attempt += 1
-                    continue
-                } catch let error as NSError where isCrossDeviceError(error) {
-                    return .crossDevice
-                }
-            }
-            throw FileStoreError.unreadableFile(preferredFilename)
         }
     }
 
@@ -817,32 +757,12 @@ final class LocalFileStore: FileStoreProtocol, Sendable {
     }
 
     static func sanitizeFilename(_ raw: String) -> String {
-        // Take last path component, strip leading dots so files are never hidden from LibrarySync.
-        let lastComponent = (raw as NSString).lastPathComponent
-        let replaced = lastComponent
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let strippedDots = String(replaced.drop(while: { $0 == "." }))
-        if strippedDots.isEmpty || strippedDots == "." || strippedDots == ".." {
-            return UUID().uuidString
-        }
-        return strippedDots
+        FileStagingSupport.sanitizeFilename(raw)
     }
 
     private func availableCapacityBytes() -> Int64? {
         let values = try? documentsURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         return values?.volumeAvailableCapacityForImportantUsage
-    }
-
-    private func isCrossDeviceError(_ error: NSError) -> Bool {
-        if error.domain == NSPOSIXErrorDomain && error.code == Int(EXDEV) {
-            return true
-        }
-        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
-            return isCrossDeviceError(underlying)
-        }
-        return false
     }
 
     private func classifyError(_ error: Error, filename: String) -> Error {

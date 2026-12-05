@@ -31,8 +31,6 @@ final class LibraryViewController: UIViewController {
 
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Section, Row>!
-    private let emptyView = EmptyLibraryView()
-    private let filterEmptyLabel = UILabel()
 
     private var lastRenderedRecords: [UUID: MediaItemRecord] = [:]
     private var lastRenderedHighlights: Set<UUID> = []
@@ -58,12 +56,10 @@ final class LibraryViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = ThemeColors.background
         title = "Library"
-        navigationController?.navigationBar.prefersLargeTitles = true
         navigationItem.largeTitleDisplayMode = .inline
 
         setupNavigationBar()
         setupCollectionView()
-        setupEmptyStates()
         configureDataSource()
     }
 
@@ -190,36 +186,37 @@ final class LibraryViewController: UIViewController {
         return section
     }
 
-    private func setupEmptyStates() {
-        emptyView.onChooseFiles = { [weak self] in
+    private func makeEmptyLibraryConfiguration() -> UIContentUnavailableConfiguration {
+        var config = UIContentUnavailableConfiguration.empty()
+        config.image = UIImage(
+            systemName: "tray.and.arrow.down",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 52, weight: .regular)
+        )
+        config.imageProperties.tintColor = ThemeColors.secondaryInk
+        config.text = "Add Audio & Video"
+        config.textProperties.color = ThemeColors.primaryInk
+        config.secondaryText = "From Files, Photos or another app."
+        config.secondaryTextProperties.color = ThemeColors.secondaryInk
+
+        var filesButton = UIButton.Configuration.filled()
+        filesButton.title = "Choose Files"
+        filesButton.cornerStyle = .capsule
+        filesButton.baseBackgroundColor = ThemeColors.invertedBackground
+        filesButton.baseForegroundColor = ThemeColors.invertedInk
+        filesButton.contentInsets = NSDirectionalEdgeInsets(top: 13, leading: 26, bottom: 13, trailing: 26)
+        config.button = filesButton
+        config.buttonProperties.primaryAction = UIAction { [weak self] _ in
             self?.presentFilesPicker()
         }
-        emptyView.onChooseFromPhotos = { [weak self] in
+
+        var photosButton = UIButton.Configuration.plain()
+        photosButton.title = "Choose from Photos"
+        photosButton.baseForegroundColor = ThemeColors.primaryInk
+        config.secondaryButton = photosButton
+        config.secondaryButtonProperties.primaryAction = UIAction { [weak self] _ in
             self?.presentPhotosPicker()
         }
-        emptyView.translatesAutoresizingMaskIntoConstraints = false
-        emptyView.isHidden = true
-        view.addSubview(emptyView)
-
-        filterEmptyLabel.font = UIFontMetrics(forTextStyle: .body).scaledFont(
-            for: .systemFont(ofSize: 16, weight: .regular)
-        )
-        filterEmptyLabel.adjustsFontForContentSizeCategory = true
-        filterEmptyLabel.textColor = ThemeColors.secondaryInk
-        filterEmptyLabel.textAlignment = .center
-        filterEmptyLabel.isHidden = true
-        filterEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(filterEmptyLabel)
-
-        NSLayoutConstraint.activate([
-            emptyView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            emptyView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            emptyView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            emptyView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
-
-            filterEmptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            filterEmptyLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor)
-        ])
+        return config
     }
 
     private func configureDataSource() {
@@ -309,8 +306,15 @@ final class LibraryViewController: UIViewController {
         nowPlaying: NowPlaying
     ) {
         let isCompletelyEmpty = allItems.isEmpty
-        emptyView.isHidden = !isCompletelyEmpty
         collectionView.isHidden = isCompletelyEmpty
+        if isCompletelyEmpty {
+            if contentUnavailableConfiguration == nil {
+                contentUnavailableConfiguration = makeEmptyLibraryConfiguration()
+            }
+            collectionView.backgroundView = nil
+        } else {
+            contentUnavailableConfiguration = nil
+        }
 
         if let mainIndex = dataSource.snapshot().indexOfSection(.main),
            let header = collectionView.supplementaryView(
@@ -321,10 +325,16 @@ final class LibraryViewController: UIViewController {
         }
 
         if !isCompletelyEmpty && visibleItems.isEmpty {
-            filterEmptyLabel.text = selectedFilter == .audio ? "No Audio Files" : "No Video Files"
-            filterEmptyLabel.isHidden = false
-        } else {
-            filterEmptyLabel.isHidden = true
+            var filterConfig = UIContentUnavailableConfiguration.empty()
+            filterConfig.secondaryText = selectedFilter == .audio ? "No Audio Files" : "No Video Files"
+            filterConfig.secondaryTextProperties.color = ThemeColors.secondaryInk
+            if let existing = collectionView.backgroundView as? UIContentUnavailableView {
+                existing.configuration = filterConfig
+            } else {
+                collectionView.backgroundView = UIContentUnavailableView(configuration: filterConfig)
+            }
+        } else if !isCompletelyEmpty {
+            collectionView.backgroundView = nil
         }
 
         var snapshot = NSDiffableDataSourceSnapshot<Section, Row>()

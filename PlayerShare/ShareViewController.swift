@@ -182,28 +182,67 @@ private enum ShareFileCopier {
         return localCount
     }
 
-    @MainActor
-    static func copyAttachment(_ provider: NSItemProvider, into incomingDir: URL) async -> Bool {
-        let suggestedName = provider.suggestedName
+    private final class ProgressBox: @unchecked Sendable {
+        var progress: Progress?
+    }
 
-        if let mediaType = preferredMediaTypeIdentifier(for: provider) {
-            return await withCheckedContinuation { continuation in
+    /// Wraps an `NSItemProvider` progress-returning load call with structured cancellation.
+    @MainActor
+    private static func loadWithCancellation<T: Sendable>(
+        _ start: (@escaping @Sendable (T) -> Void) -> Progress?
+    ) async -> T {
+        let progressBox = Mutex(ProgressBox())
+        let cancelled = Mutex(false)
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
                 let resumed = Mutex(false)
-                func resumeOnce(_ value: Bool) {
-                    if resumed.withLock({ flag in
+                let resumeOnce: @Sendable (T) -> Void = { value in
+                    let shouldResume = resumed.withLock { flag -> Bool in
                         guard !flag else { return false }
                         flag = true
                         return true
-                    }) {
+                    }
+                    if shouldResume {
                         continuation.resume(returning: value)
                     }
                 }
+                let progress = start(resumeOnce)
+                let shouldCancelNow = progressBox.withLock { box -> Bool in
+                    box.progress = progress
+                    return cancelled.withLock { $0 }
+                }
+                if shouldCancelNow {
+                    progress?.cancel()
+                }
+            }
+        } onCancel: {
+            let progress = progressBox.withLock { box -> Progress? in
+                cancelled.withLock { $0 = true }
+                return box.progress
+            }
+            progress?.cancel()
+        }
+    }
+
+    @MainActor
+    static func copyAttachment(_ provider: NSItemProvider, into incomingDir: URL) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let suggestedName = provider.suggestedName
+
+        if let mediaType = preferredMediaTypeIdentifier(for: provider) {
+            return await loadWithCancellation { resumeOnce in
                 provider.loadFileRepresentation(forTypeIdentifier: mediaType) { tempURL, _ in
                     guard let tempURL else {
                         resumeOnce(false)
                         return
                     }
                     let filename = buildFilename(tempURL: tempURL, suggestedName: suggestedName)
+                    guard SupportedMediaFormat(url: tempURL) != nil
+                            || SupportedMediaFormat(fileExtension: (filename as NSString).pathExtension) != nil else {
+                        resumeOnce(false)
+                        return
+                    }
                     let ok = atomicStageAndMove(from: tempURL, filename: filename, into: incomingDir)
                     resumeOnce(ok)
                 }
@@ -211,17 +250,7 @@ private enum ShareFileCopier {
         }
 
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            return await withCheckedContinuation { continuation in
-                let resumed = Mutex(false)
-                func resumeOnce(_ value: Bool) {
-                    if resumed.withLock({ flag in
-                        guard !flag else { return false }
-                        flag = true
-                        return true
-                    }) {
-                        continuation.resume(returning: value)
-                    }
-                }
+            return await loadWithCancellation { resumeOnce in
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                     let resolvedURL: URL?
                     if let url = item as? URL {
@@ -245,9 +274,15 @@ private enum ShareFileCopier {
                     }
 
                     let filename = buildFilename(tempURL: fileURL, suggestedName: suggestedName)
+                    guard SupportedMediaFormat(url: fileURL) != nil
+                            || SupportedMediaFormat(fileExtension: (filename as NSString).pathExtension) != nil else {
+                        resumeOnce(false)
+                        return
+                    }
                     let ok = atomicStageAndMove(from: fileURL, filename: filename, into: incomingDir)
                     resumeOnce(ok)
                 }
+                return nil
             }
         }
 
@@ -275,28 +310,18 @@ private enum ShareFileCopier {
         }
 
         return moveLock.withLock { _ in
-            let base = incomingDir.appendingPathComponent(filename)
-            let stem = base.deletingPathExtension().lastPathComponent
-            let ext = base.pathExtension
-
-            var attempt = 1
-            while attempt <= 1000 {
-                let candidateName = attempt == 1
-                    ? filename
-                    : (ext.isEmpty ? "\(stem) \(attempt)" : "\(stem) \(attempt).\(ext)")
-                let destination = incomingDir.appendingPathComponent(candidateName)
-                do {
-                    try fm.moveItem(at: stagingURL, to: destination)
+            do {
+                if case .moved = try FileStagingSupport.moveToUniqueDestination(
+                    from: stagingURL,
+                    in: incomingDir,
+                    preferredFilename: filename,
+                    fileManager: fm
+                ) {
                     return true
-                } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError {
-                    attempt += 1
-                    continue
-                } catch {
-                    try? fm.removeItem(at: stagingURL)
-                    return false
                 }
+            } catch {
+                // Fall through to staging cleanup.
             }
-
             try? fm.removeItem(at: stagingURL)
             return false
         }
@@ -321,11 +346,6 @@ private enum ShareFileCopier {
             rawName = tempExt.isEmpty ? UUID().uuidString : "\(UUID().uuidString).\(tempExt)"
         }
 
-        let last = (rawName as NSString).lastPathComponent
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let stripped = String(last.drop(while: { $0 == "." }))
-        return stripped.isEmpty ? UUID().uuidString : stripped
+        return FileStagingSupport.sanitizeFilename(rawName)
     }
 }

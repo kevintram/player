@@ -11,8 +11,8 @@ private final class NoOpAudioSession: AudioSessionManaging {
     var onShouldPause: (@MainActor () -> Void)?
     var onShouldResume: (@MainActor () -> Void)?
     var isCurrentlyPlaying: (@MainActor () -> Bool)?
-    func configureForMedia(isVideo: Bool) {}
-    func activateForPlayback(isVideo: Bool, completion: (@MainActor (Bool) -> Void)?) { completion?(true) }
+    func configureForMedia(isVideo: Bool) async {}
+    func activateForPlayback(isVideo: Bool) async -> Bool { true }
     func handleInterruption(type: AVAudioSession.InterruptionType, options: AVAudioSession.InterruptionOptions) {}
     func handleRouteChange(reason: AVAudioSession.RouteChangeReason) {}
     func handleMediaServicesReset() {}
@@ -70,8 +70,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 isPlayed: idx % 17 == 0,
                 artworkFile: nil,
                 dateAdded: baseDate.addingTimeInterval(Double(idx) * 60),
-                lastPlayedAt: lastPlayed,
-                importState: .ready
+                lastPlayedAt: lastPlayed
             )
             context.insert(item)
         }
@@ -226,8 +225,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
             position: 420,
             isPlayed: false,
             artworkFile: nil,
-            dateAdded: Date(),
-            importState: .ready
+            dateAdded: Date()
         )
         env.playbackController.load(track, autoplay: false, savePrevious: false)
 

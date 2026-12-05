@@ -109,16 +109,13 @@ final class ArtworkTileView: UIView {
             if artworkFile == nil || imageView.image != nil {
                 return
             }
-            if let file = artworkFile, loader.isKnownMissing(filename: file) {
-                return
-            }
         }
 
         loadTask?.cancel()
         currentArtworkFile = artworkFile
         currentBucket = bucket
 
-        guard let artworkFile, !loader.isKnownMissing(filename: artworkFile) else {
+        guard let artworkFile else {
             imageView.image = nil
             imageView.isHidden = true
             waveformImageView.isHidden = false

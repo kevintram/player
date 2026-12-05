@@ -41,7 +41,7 @@ struct ImportServiceTests {
         let context = ModelContext(container)
         let items = try context.fetch(FetchDescriptor<MediaItem>())
         #expect(items.count == 20)
-        #expect(items.allSatisfy { $0.importState == .ready && $0.format == "MP3" })
+        #expect(items.allSatisfy { $0.format == "MP3" })
     }
 
     @Test
@@ -57,8 +57,7 @@ struct ImportServiceTests {
             title: "Existing Book",
             format: "M4B",
             isVideo: false,
-            duration: 3600,
-            importState: .ready
+            duration: 3600
         )
         container.mainContext.insert(existing)
         try container.mainContext.save()
@@ -194,105 +193,89 @@ struct ImportServiceTests {
             dateAdded: clock.now().addingTimeInterval(-10)
         )
 
-        // 1. Verify LibraryStore transient progress overlay lifecycle, pruning, and cache preservation.
+        // 1. Verify LibraryStore in-memory import placeholder lifecycle, progress updates, and cache preservation.
         let placeholderID = UUID()
-        let deletedID = UUID()
-        let failedID = UUID()
-        try await dataActor.insertPlaceholders([
-            PlaceholderSeed(
+        let cancelledID = UUID()
+        store.applyPlaceholderEvent(.added([
+            MediaItemRecord(
                 id: placeholderID,
                 relativePath: "",
                 fingerprint: "",
                 title: "Large Episode",
                 format: "MP3",
                 isVideo: false,
+                duration: 0,
+                position: 0,
+                isPlayed: false,
+                artworkFile: nil,
                 dateAdded: clock.now(),
                 importState: .waiting
             ),
-            PlaceholderSeed(
-                id: deletedID,
+            MediaItemRecord(
+                id: cancelledID,
                 relativePath: "",
                 fingerprint: "",
                 title: "Cancelled",
                 format: "MP3",
                 isVideo: false,
+                duration: 0,
+                position: 0,
+                isPlayed: false,
+                artworkFile: nil,
                 dateAdded: clock.now().addingTimeInterval(-1),
                 importState: .waiting
-            ),
-            PlaceholderSeed(
-                id: failedID,
-                relativePath: "",
-                fingerprint: "",
-                title: "Failed",
-                format: "MP3",
-                isVideo: false,
-                dateAdded: clock.now().addingTimeInterval(-2),
-                importState: .failed("broken")
             )
-        ])
-
-        // Progress arriving before initial reload is retained and applied on reload; .failed is not overwritten.
-        store.applyTransientImportProgress(id: placeholderID, progress: 0.25)
-        store.applyTransientImportProgress(id: deletedID, progress: 0.3)
-        store.applyTransientImportProgress(id: failedID, progress: 0.5)
+        ]))
+        store.applyPlaceholderEvent(.progress(placeholderID, 0.25))
+        store.applyPlaceholderEvent(.progress(cancelledID, 0.3))
         await store.reload()
         #expect(store.item(withID: placeholderID)?.importState == .importing(0.25))
-        #expect(store.item(withID: deletedID)?.importState == .importing(0.3))
-        #expect(store.item(withID: failedID)?.importState == .failed("broken"))
+        #expect(store.item(withID: cancelledID)?.importState == .importing(0.3))
+        #expect(store.inFlightImportCountForTesting == 2)
 
         // Warm search cache, then emit progress and verify search cache is NOT invalidated.
         #expect(store.items(matching: "existing").map(\.id) == [readyID])
         #expect(store.hasCachedSearchEntriesForTesting)
-        store.applyTransientImportProgress(id: placeholderID, progress: 0.65)
-        store.applyTransientImportProgress(id: placeholderID, progress: 0.4)
+        store.applyPlaceholderEvent(.progress(placeholderID, 0.65))
+        store.applyPlaceholderEvent(.progress(placeholderID, 0.4))
         #expect(store.item(withID: placeholderID)?.importState == .importing(0.65))
         #expect(store.hasCachedSearchEntriesForTesting)
 
-        // Active reload deletion: even if a progress tick arrives mid-reload for a previously loaded item,
-        // deleting it in SQLite prunes its transient progress entry.
-        store.beforeReload = { [weak store] in
-            store?.applyTransientImportProgress(id: deletedID, progress: 0.45)
-        }
-        try await dataActor.deleteItem(id: deletedID)
-        await store.reload()
-        store.beforeReload = nil
-        #expect(store.item(withID: placeholderID)?.importState == .importing(0.65))
-        #expect(store.item(withID: deletedID) == nil)
-        #expect(store.transientImportProgressCountForTesting == 1)
+        // Removing a cancelled placeholder drops it immediately and ignores late progress ticks.
+        store.applyPlaceholderEvent(.removed([cancelledID]))
+        store.applyPlaceholderEvent(.progress(cancelledID, 0.8))
+        #expect(store.item(withID: cancelledID) == nil)
+        #expect(store.inFlightImportCountForTesting == 1)
 
-        // Explicit clear blocks late out-of-order ticks from resurrecting ghost entries.
-        store.clearTransientImportProgress(id: deletedID)
-        store.applyTransientImportProgress(id: deletedID, progress: 0.8)
-        #expect(store.transientImportProgressCountForTesting == 1)
-
-        // Finalizing to .ready clears transient overlay and ignores late progress ticks.
-        try await dataActor.finalizeImport(
+        // Inserting the finalized ready item in SQLite and reloading replaces the in-memory placeholder cleanly.
+        try await dataActor.insertReadyItem(
             id: placeholderID,
             relativePath: "large.mp3",
             fingerprint: "fp-large",
             title: "Large Episode",
+            format: "MP3",
             isVideo: false,
             duration: 600,
-            artworkFile: nil
+            artworkFile: nil,
+            dateAdded: clock.now()
         )
         await store.reload()
         #expect(store.item(withID: placeholderID)?.importState == .ready)
-        #expect(store.transientImportProgressCountForTesting == 0)
-        store.applyTransientImportProgress(id: placeholderID, progress: 0.9)
+        #expect(store.inFlightImportCountForTesting == 0)
+        store.applyPlaceholderEvent(.progress(placeholderID, 0.9))
         #expect(store.item(withID: placeholderID)?.importState == .ready)
-        #expect(store.transientImportProgressCountForTesting == 0)
 
-        // 2. Verify ImportService throttles high-frequency copy ticks (no duplicate 0.0, throttled intermediates, exact 1.0 + nil clear).
+        // 2. Verify ImportService throttles high-frequency copy ticks (no duplicate 0.0, throttled intermediates, exact 1.0 + removal).
         let libraryChanges = Mutex(0)
-        let progressEvents = Mutex<[(UUID, Double?)]>([])
+        let placeholderEvents = Mutex<[ImportPlaceholderEvent]>([])
         let service = ImportService(
             dataActor: dataActor,
             fileStore: fileStore,
             mediaInspector: inspector,
             clock: clock,
             onLibraryChanged: { libraryChanges.withLock { $0 += 1 } },
-            onImportProgress: { id, progress in
-                progressEvents.withLock { $0.append((id, progress)) }
+            onPlaceholderEvent: { event in
+                placeholderEvents.withLock { $0.append(event) }
             },
             structuralNotifyInterval: .seconds(10),
             progressMinInterval: .milliseconds(50)
@@ -306,15 +289,21 @@ struct ImportServiceTests {
 
         let burstResult = await service.importFiles(urls: [burstURL])
         let burstID = try #require(burstResult.importedIDs.first)
-        let burstTicks = progressEvents.withLock { $0 }.filter { $0.0 == burstID }
-        // Expected: initial 0.0, one throttled intermediate (first >= 0.005), 1.0 completion, and final nil clear.
-        let numericTicks = burstTicks.compactMap(\.1)
+        let events = placeholderEvents.withLock { $0 }
+        let numericTicks: [Double] = events.compactMap { event in
+            if case .progress(burstID, let fraction) = event { return fraction }
+            return nil
+        }
+        let wasFinalized = events.contains { event in
+            if case .finalized(let record) = event { return record.id == burstID && record.importState == .ready }
+            return false
+        }
         #expect(numericTicks.first == 0.0)
         #expect(numericTicks.last == 1.0)
         #expect(numericTicks.count == 3)
-        #expect(burstTicks.last?.1 == nil)
-        // Only 2 structural notifications: batched placeholder insert + final flush.
-        #expect(libraryChanges.withLock { $0 } == 2)
+        #expect(wasFinalized)
+        // Only 1 structural notification (finalization) since placeholders stay in memory.
+        #expect(libraryChanges.withLock { $0 } == 1)
 
         // 3. Verify trailing-edge structural flush fires while a subsequent slow file is still copying.
         let trailingChanges = Mutex(0)
@@ -341,8 +330,8 @@ struct ImportServiceTests {
 
         let trailingResult = await trailingService.importFiles(urls: [fastURL, slowURL])
         #expect(trailingResult.importedIDs.count == 2)
-        // Notify #1 = placeholder insert; Notify #2 = trailing flush for fast.mp3 BEFORE slow.mp4 finishes.
-        #expect(observedDuringSlowCopy.withLock { $0 } >= 2)
+        // Notify #1 = fast.mp3 finalized BEFORE slow.mp4 finishes.
+        #expect(observedDuringSlowCopy.withLock { $0 } >= 1)
     }
 
     @Test
@@ -353,15 +342,21 @@ struct ImportServiceTests {
         let clock = FakeClock()
         let dataActor = LibraryDataActor(modelContainer: container)
 
+        let addedCount = Mutex(0)
         let clearedIDs = Mutex(Set<UUID>())
         let service = ImportService(
             dataActor: dataActor,
             fileStore: fileStore,
             mediaInspector: inspector,
             clock: clock,
-            onImportProgress: { id, progress in
-                if progress == nil {
-                    clearedIDs.withLock { _ = $0.insert(id) }
+            onPlaceholderEvent: { event in
+                switch event {
+                case .added(let records):
+                    addedCount.withLock { $0 += records.count }
+                case .progress, .finalized:
+                    break
+                case .removed(let ids):
+                    clearedIDs.withLock { $0.formUnion(ids) }
                 }
             }
         )
@@ -381,9 +376,9 @@ struct ImportServiceTests {
         let importTask = Task {
             await service.importFiles(urls: [url1, url2, url3, url4, url5])
         }
-        // Wait until all 5 placeholders are inserted, then cancel mid-copy.
+        // Wait until all 5 in-memory placeholders are published, then cancel mid-copy.
         for _ in 0..<50 {
-            if (try? await dataActor.fetchAllLibraryRecords().count) == 5 {
+            if addedCount.withLock({ $0 }) == 5 {
                 break
             }
             try await Task.sleep(for: .milliseconds(10))
@@ -395,7 +390,6 @@ struct ImportServiceTests {
         #expect(try await dataActor.fetchAllLibraryRecords().isEmpty)
         #expect(clearedIDs.withLock { $0.count } == 5)
         let snapshot = await service.activeSnapshot()
-        #expect(snapshot.itemIDs.isEmpty)
         #expect(snapshot.fingerprints.isEmpty)
         #expect(snapshot.relativePaths.isEmpty)
     }
@@ -474,7 +468,6 @@ struct ImportServiceTests {
         #expect(peak >= 2 && peak <= 3)
 
         let snapshot = await service.activeSnapshot()
-        #expect(snapshot.itemIDs.isEmpty)
         #expect(snapshot.fingerprints.isEmpty)
         #expect(snapshot.relativePaths.isEmpty)
     }
@@ -498,11 +491,17 @@ struct ImportServiceTests {
         let clock = FakeClock()
         let dataActor = LibraryDataActor(modelContainer: container)
 
+        let publishedPlaceholderCount = Mutex(0)
         let service = ImportService(
             dataActor: dataActor,
             fileStore: fileStore,
             mediaInspector: inspector,
-            clock: clock
+            clock: clock,
+            onPlaceholderEvent: { event in
+                if case .added(let records) = event {
+                    publishedPlaceholderCount.withLock { $0 += records.count }
+                }
+            }
         )
 
         let payload = Data(repeating: 0x42, count: 128 * 1024)
@@ -543,7 +542,7 @@ struct ImportServiceTests {
                 format: .mov,
                 fallbackTitle: "Clip 1"
             ) { onProgress in
-                let count = (try? await dataActor.fetchAllLibraryRecords().count) ?? 0
+                let count = publishedPlaceholderCount.withLock { $0 }
                 if count == 4 {
                     sawPlaceholdersBeforePrepareFinished.withLock { $0 = true }
                 }

@@ -136,12 +136,10 @@ struct AudioSessionTests {
     @Test
     func switchesCategoryPolicyForAudioAndVideoAndRecoversFromReset() async {
         let session = AudioSessionService(observeSystemNotifications: false)
-        session.configureForMedia(isVideo: false)
-        await session.flushPendingOperations()
+        await session.configureForMedia(isVideo: false)
         #expect(AVAudioSession.sharedInstance().category == .playback)
 
-        session.configureForMedia(isVideo: true)
-        await session.flushPendingOperations()
+        await session.configureForMedia(isVideo: true)
         #expect(AVAudioSession.sharedInstance().category == .playback)
         #expect(AVAudioSession.sharedInstance().mode == .moviePlayback)
 
@@ -157,22 +155,18 @@ struct AudioSessionTests {
         await backend.holdNextActivate()
         let session = AudioSessionService(observeSystemNotifications: false, backend: backend)
 
-        var firstResults: [Bool] = []
-        session.activateForPlayback(isVideo: false) { firstResults.append($0) }
-        session.activateForPlayback(isVideo: false) { firstResults.append($0) }
+        async let first = session.activateForPlayback(isVideo: false)
+        async let second = session.activateForPlayback(isVideo: false)
 
         await backend.waitForHeldActivate()
         await backend.releaseHeldActivate(result: false)
-        await session.flushPendingOperations()
 
-        #expect(firstResults == [false, false])
+        let results = await [first, second]
+        #expect(results == [false, false])
         #expect(await backend.activateCallCount == 1)
 
         // Retry after failure should invoke backend.activate() again and succeed.
-        var retryResult: Bool?
-        session.activateForPlayback(isVideo: false) { retryResult = $0 }
-        await session.flushPendingOperations()
-
+        let retryResult = await session.activateForPlayback(isVideo: false)
         #expect(retryResult == true)
         #expect(await backend.activateCallCount == 2)
     }
@@ -183,34 +177,33 @@ struct AudioSessionTests {
         await backend.holdNextCategory()
         let session = AudioSessionService(observeSystemNotifications: false, backend: backend)
 
-        // Start a category configuration and hold it in flight.
-        session.configureForMedia(isVideo: false)
+        // Start activation while category configuration is held in flight.
+        async let activationResult = session.activateForPlayback(isVideo: false)
         await backend.waitForHeldCategory()
-
-        // Queue activation behind the in-flight category call.
-        var activationResult: Bool?
-        session.activateForPlayback(isVideo: false) { activationResult = $0 }
 
         // Interruption begins before activation runs.
         session.handleInterruption(type: .began, options: [])
-        #expect(activationResult == false)
 
-        // Release the held category call and drain the queue.
+        // Release the held category call and confirm activation returns false without calling activate().
         await backend.releaseHeldCategory(result: true)
-        await session.flushPendingOperations()
-
-        // Stale activation must NOT call backend.activate() after interruption began.
+        #expect(await activationResult == false)
         #expect(await backend.activateCallCount == 0)
     }
 
     @Test
     func serializesCategorySwitchAndActivationInFIFOOrder() async {
         let backend = FakeAudioSessionBackend()
+        await backend.holdNextCategory()
         let session = AudioSessionService(observeSystemNotifications: false, backend: backend)
 
-        session.activateForPlayback(isVideo: false) { _ in }
-        session.configureForMedia(isVideo: true)
-        await session.flushPendingOperations()
+        let activationTask = Task { await session.activateForPlayback(isVideo: false) }
+        await backend.waitForHeldCategory()
+        let switchTask = Task { await session.configureForMedia(isVideo: true) }
+        await Task.yield()
+        await backend.releaseHeldCategory(result: true)
+
+        _ = await activationTask.value
+        await switchTask.value
 
         let events = await backend.events
         #expect(events == [
@@ -259,8 +252,7 @@ struct AudioSessionTests {
             position: 42,
             isPlayed: false,
             artworkFile: "cover.jpg",
-            dateAdded: Date(),
-            importState: .ready
+            dateAdded: Date()
         )
 
         nowPlaying.update(item: item, isPlaying: true, position: 42, duration: 300, rate: 1.5)

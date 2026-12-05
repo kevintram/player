@@ -6,6 +6,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     private(set) var environment: AppEnvironment?
     private var rootTabBarController: RootTabBarController?
     private var coldLaunchSignpost: OSSignpostIntervalState?
+    private var foregroundSyncTask: Task<Void, Never>?
 
     func scene(
         _ scene: UIScene,
@@ -17,10 +18,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         coldLaunchSignpost = PerformanceSignposts.begin(PerformanceSignposts.coldLaunchTTI)
 
         let env: AppEnvironment
-        do {
-            env = try AppEnvironment.live()
-        } catch {
-            fatalError("Failed to initialize AppEnvironment: \(error)")
+        if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
+            env = appDelegate.environment
+        } else {
+            do {
+                env = try AppEnvironment.live()
+            } catch {
+                fatalError("Failed to initialize AppEnvironment: \(error)")
+            }
         }
         self.environment = env
 
@@ -28,7 +33,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let fileStore = env.fileStore
         Task.detached(priority: .utility) {
             ImportCoordinator.cleanStalePhotoStagingDirectories(olderThan: cleanupCutoff)
-            (fileStore as? LocalFileStore)?.cleanStaleStagingFiles(olderThan: cleanupCutoff)
+            fileStore.cleanStaleStagingFiles(olderThan: cleanupCutoff)
         }
 
         let root = RootTabBarController(environment: env)
@@ -57,20 +62,25 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneWillEnterForeground(_ scene: UIScene) {
         rootTabBarController?.handleWillEnterForeground()
         guard let env = environment else { return }
-        Task { @MainActor [weak self] in
+        foregroundSyncTask?.cancel()
+        foregroundSyncTask = Task { @MainActor [weak self] in
             await PerformanceSignposts.measureAsync(PerformanceSignposts.foregroundSync) {
                 let result = await env.librarySync.sync()
+                guard !Task.isCancelled else { return }
                 if result.hasChanges {
                     async let libraryReload: Void = env.libraryStore.reload()
                     async let queueReload: Void = env.queueStore.reload()
                     _ = await (libraryReload, queueReload)
                 }
+                guard !Task.isCancelled else { return }
                 self?.rootTabBarController?.handleSyncResult(result)
             }
         }
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {
+        foregroundSyncTask?.cancel()
+        foregroundSyncTask = nil
         endColdLaunchSignpostIfNeeded()
     }
 
@@ -82,7 +92,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneWillResignActive(_ scene: UIScene) {
-        environment?.playbackController.handleBackgroundTransition()
+        environment?.playbackController.handleWillResignActive()
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {

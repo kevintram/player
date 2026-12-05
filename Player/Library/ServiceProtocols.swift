@@ -91,9 +91,11 @@ protocol FileStoreProtocol: Sendable {
     func deleteArtwork(filename: String) throws
     func artworkURL(for filename: String) -> URL
     func mediaURL(forRelativePath relativePath: String) -> URL
+    func cleanStaleStagingFiles(olderThan cutoff: Date)
 }
 
 extension FileStoreProtocol {
+    func cleanStaleStagingFiles(olderThan cutoff: Date) {}
     func importFileIntoDocuments(
         from sourceURL: URL,
         preferredFilename: String,

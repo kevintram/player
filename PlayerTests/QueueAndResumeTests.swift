@@ -272,8 +272,7 @@ struct QueueAndResumeTests {
             position: 0,
             isPlayed: false,
             artworkFile: nil,
-            dateAdded: clock.now(),
-            importState: .ready
+            dateAdded: clock.now()
         )
         let playback = PlaybackController(
             dataActor: dataActor,

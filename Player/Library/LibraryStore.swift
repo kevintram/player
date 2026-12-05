@@ -30,7 +30,7 @@ struct MediaItemRecord: Identifiable, Hashable, Sendable {
         artworkFile: String?,
         dateAdded: Date,
         lastPlayedAt: Date? = nil,
-        importState: ImportState
+        importState: ImportState = .ready
     ) {
         self.id = id
         self.relativePath = relativePath
@@ -87,8 +87,6 @@ struct MediaItemRecord: Identifiable, Hashable, Sendable {
             return "\(format) · Waiting"
         case .importing:
             return "\(format) · Importing"
-        case .failed:
-            return "\(format) · Failed"
         case .ready:
             if isPlayed {
                 return "\(format) · Played"
@@ -115,6 +113,18 @@ enum LibraryFilter: Int, CaseIterable, Sendable {
     }
 }
 
+struct PlaybackPatch {
+    var position: Double?
+    var isPlayed: Bool?
+    var lastPlayedAt: Date?
+
+    mutating func merge(position: Double?, isPlayed: Bool?, lastPlayedAt: Date?) {
+        if let position { self.position = position }
+        if let isPlayed { self.isPlayed = isPlayed }
+        if let lastPlayedAt { self.lastPlayedAt = lastPlayedAt }
+    }
+}
+
 @MainActor
 @Observable
 final class LibraryStore {
@@ -126,6 +136,8 @@ final class LibraryStore {
     var onItemDeleted: (@MainActor (UUID) -> Void)?
     var beforeReload: (@MainActor () async -> Void)?
 
+    @ObservationIgnored private var persistedItems: [MediaItemRecord] = []
+    @ObservationIgnored private var inFlightImports: [MediaItemRecord] = []
     @ObservationIgnored private var indexByID: [UUID: Int] = [:]
     @ObservationIgnored private var cachedAudioItems: [MediaItemRecord]?
     @ObservationIgnored private var cachedVideoItems: [MediaItemRecord]?
@@ -133,30 +145,16 @@ final class LibraryStore {
     @ObservationIgnored private var cachedRecentlyPlayed: [MediaItemRecord]?
     @ObservationIgnored private var cachedSearchEntries: [(item: MediaItemRecord, normalizedTitle: String)]?
     @ObservationIgnored private var cachedSearchLocaleID: String?
-    @ObservationIgnored private var transientImportProgress: [UUID: (progress: Double, generation: UInt64)] = [:]
-    @ObservationIgnored private var terminatedImportIDs: [UUID: UInt64] = [:]
-
-    private struct PlaybackPatch {
-        var position: Double?
-        var isPlayed: Bool?
-        var lastPlayedAt: Date?
-
-        mutating func merge(position: Double?, isPlayed: Bool?, lastPlayedAt: Date?) {
-            if let position { self.position = position }
-            if let isPlayed { self.isPlayed = isPlayed }
-            if let lastPlayedAt { self.lastPlayedAt = lastPlayedAt }
-        }
-    }
 
     private let dataActor: LibraryDataActor
     private let fileStore: any FileStoreProtocol
     private let artworkLoader: ArtworkLoader
     private var observerToken: (any NSObjectProtocol)?
     private var highlightTasks: [UUID: Task<Void, Never>] = [:]
-    private var reloadGeneration: UInt64 = 0
     private var inFlightReloadTask: Task<Void, Never>?
     private var hasPendingReload = false
-    private var activeReloadCount = 0
+    private var isReloading = false
+    private var mutationVersion: UInt64 = 0
     private var patchesDuringReload: [UUID: PlaybackPatch] = [:]
     private var deletingIDs = Set<UUID>()
 
@@ -189,15 +187,27 @@ final class LibraryStore {
         }
     }
 
-    private func replaceItems(_ newItems: [MediaItemRecord]) {
+    private func rebuildItems(invalidateReadyCaches: Bool = true) {
+        let persistedIDs = Set(persistedItems.map(\.id))
+        if !inFlightImports.isEmpty {
+            inFlightImports.removeAll { persistedIDs.contains($0.id) }
+        }
+        let merged = inFlightImports + persistedItems
         var map: [UUID: Int] = [:]
-        map.reserveCapacity(newItems.count)
-        for (idx, item) in newItems.enumerated() {
+        map.reserveCapacity(merged.count)
+        for (idx, item) in merged.enumerated() {
             map[item.id] = idx
         }
         indexByID = map
-        invalidateDerivedCaches()
-        items = newItems
+        if invalidateReadyCaches {
+            invalidateDerivedCaches()
+        } else {
+            cachedAudioItems = nil
+            cachedVideoItems = nil
+        }
+        if items != merged {
+            items = merged
+        }
     }
 
     private func invalidateDerivedCaches() {
@@ -290,20 +300,19 @@ final class LibraryStore {
     }
 
     func reload() async {
+        hasPendingReload = true
         if let existing = inFlightReloadTask {
-            hasPendingReload = true
             await existing.value
-            if hasPendingReload {
-                hasPendingReload = false
-                await reload()
-            }
             return
         }
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performReloadPass()
-            self.inFlightReloadTask = nil
+            defer { self.inFlightReloadTask = nil }
+            while self.hasPendingReload {
+                self.hasPendingReload = false
+                await self.performReloadPass()
+            }
         }
         inFlightReloadTask = task
         await task.value
@@ -311,24 +320,20 @@ final class LibraryStore {
 
     private func performReloadPass() async {
         await PerformanceSignposts.measureAsync(PerformanceSignposts.libraryReload) {
-            reloadGeneration &+= 1
-            let generation = reloadGeneration
-            activeReloadCount += 1
-            if activeReloadCount == 1 {
+            isReloading = true
+            patchesDuringReload.removeAll(keepingCapacity: true)
+            defer {
+                isReloading = false
                 patchesDuringReload.removeAll(keepingCapacity: true)
             }
-            defer {
-                activeReloadCount -= 1
-                if activeReloadCount == 0 {
-                    patchesDuringReload.removeAll(keepingCapacity: true)
-                }
-            }
 
-            let previousIDs = Set(indexByID.keys)
+            let versionAtStart = mutationVersion
             await beforeReload?()
-            guard generation == reloadGeneration else { return }
             guard var records = try? await dataActor.fetchAllLibraryRecords() else { return }
-            guard generation == reloadGeneration else { return }
+            guard versionAtStart == mutationVersion else {
+                hasPendingReload = true
+                return
+            }
 
             if !patchesDuringReload.isEmpty {
                 for index in records.indices {
@@ -342,34 +347,9 @@ final class LibraryStore {
                 }
             }
 
-            if !transientImportProgress.isEmpty {
-                var seenIDs = Set<UUID>()
-                for index in records.indices {
-                    let record = records[index]
-                    guard let entry = transientImportProgress[record.id] else { continue }
-                    seenIDs.insert(record.id)
-                    switch record.importState {
-                    case .waiting, .importing:
-                        records[index] = record.with(importState: .importing(entry.progress))
-                    case .ready, .failed:
-                        transientImportProgress.removeValue(forKey: record.id)
-                    }
-                }
-                // Prune progress entries absent from this snapshot unless the ID was not yet in `items`
-                // and its progress arrived during this pass (a newly queued placeholder awaiting reload).
-                transientImportProgress = transientImportProgress.filter { id, entry in
-                    seenIDs.contains(id) || (!previousIDs.contains(id) && entry.generation >= generation)
-                }
-            }
-
-            if !terminatedImportIDs.isEmpty {
-                terminatedImportIDs = terminatedImportIDs.filter { _, termGeneration in
-                    termGeneration >= generation
-                }
-            }
-
-            if items != records {
-                replaceItems(records)
+            if persistedItems != records {
+                persistedItems = records
+                rebuildItems(invalidateReadyCaches: true)
             }
             if !hasCompletedInitialLoad {
                 hasCompletedInitialLoad = true
@@ -422,56 +402,71 @@ final class LibraryStore {
             return
         }
 
-        reloadGeneration &+= 1
+        mutationVersion &+= 1
+        if isReloading {
+            hasPendingReload = true
+        }
         onItemDeleted?(id)
 
         highlightedIDs.remove(id)
         highlightTasks.removeValue(forKey: id)?.cancel()
-        var remaining = items
-        remaining.removeAll { $0.id == id }
-        replaceItems(remaining)
+        persistedItems.removeAll { $0.id == id }
+        rebuildItems(invalidateReadyCaches: true)
     }
 
-    func applyTransientImportProgress(id: UUID, progress: Double) {
-        guard terminatedImportIDs[id] == nil else { return }
-        let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
-        if let existingEntry = transientImportProgress[id], clamped <= existingEntry.progress {
-            return
-        }
-        guard let index = indexByID[id], items.indices.contains(index), items[index].id == id else {
-            transientImportProgress[id] = (progress: clamped, generation: reloadGeneration)
-            return
-        }
-        let existing = items[index]
-        switch existing.importState {
-        case .waiting:
-            break
-        case .importing(let currentProgress):
-            guard clamped > currentProgress else { return }
-        case .ready, .failed:
-            transientImportProgress.removeValue(forKey: id)
-            return
-        }
-        transientImportProgress[id] = (progress: clamped, generation: reloadGeneration)
-        let updated = existing.with(importState: .importing(clamped))
-        // Transient progress only mutates non-ready rows, so ready-only caches
-        // (cachedReadyItems, cachedRecentlyPlayed, cachedSearchEntries) remain valid.
-        if existing.isVideo {
-            cachedVideoItems = nil
-        } else {
-            cachedAudioItems = nil
-        }
-        items[index] = updated
-    }
+    func applyPlaceholderEvent(_ event: ImportPlaceholderEvent) {
+        switch event {
+        case .added(let placeholders):
+            guard !placeholders.isEmpty else { return }
+            let existingIDs = Set(inFlightImports.map(\.id)).union(persistedItems.map(\.id))
+            let fresh = placeholders.filter { !existingIDs.contains($0.id) }
+            guard !fresh.isEmpty else { return }
+            inFlightImports.insert(contentsOf: fresh, at: 0)
+            rebuildItems(invalidateReadyCaches: false)
 
-    func clearTransientImportProgress(id: UUID) {
-        transientImportProgress.removeValue(forKey: id)
-        terminatedImportIDs[id] = reloadGeneration
+        case .progress(let id, let progress):
+            let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
+            guard let inFlightIndex = inFlightImports.firstIndex(where: { $0.id == id }) else { return }
+            let existing = inFlightImports[inFlightIndex]
+            if case .importing(let currentProgress) = existing.importState, clamped <= currentProgress {
+                return
+            }
+            let updated = existing.with(importState: .importing(clamped))
+            inFlightImports[inFlightIndex] = updated
+            if let itemIndex = indexByID[id], items.indices.contains(itemIndex), items[itemIndex].id == id {
+                if existing.isVideo {
+                    cachedVideoItems = nil
+                } else {
+                    cachedAudioItems = nil
+                }
+                items[itemIndex] = updated
+            } else {
+                rebuildItems(invalidateReadyCaches: false)
+            }
+
+        case .finalized(let record):
+            inFlightImports.removeAll { $0.id == record.id }
+            if let existingIndex = persistedItems.firstIndex(where: { $0.id == record.id }) {
+                persistedItems[existingIndex] = record
+            } else {
+                let insertIndex = persistedItems.firstIndex { $0.dateAdded < record.dateAdded } ?? persistedItems.endIndex
+                persistedItems.insert(record, at: insertIndex)
+            }
+            rebuildItems(invalidateReadyCaches: true)
+
+        case .removed(let ids):
+            guard !ids.isEmpty, !inFlightImports.isEmpty else { return }
+            let idSet = Set(ids)
+            let beforeCount = inFlightImports.count
+            inFlightImports.removeAll { idSet.contains($0.id) }
+            guard inFlightImports.count != beforeCount else { return }
+            rebuildItems(invalidateReadyCaches: false)
+        }
     }
 
     #if DEBUG
-    var transientImportProgressCountForTesting: Int {
-        transientImportProgress.count
+    var inFlightImportCountForTesting: Int {
+        inFlightImports.count
     }
 
     var hasCachedSearchEntriesForTesting: Bool {
@@ -486,10 +481,21 @@ final class LibraryStore {
         lastPlayedAt: Date? = nil
     ) {
         let safePosition = position.map { $0.isFinite ? max(0, $0) : 0 }
-        if activeReloadCount > 0 {
+        if isReloading {
             var patch = patchesDuringReload[id] ?? PlaybackPatch()
             patch.merge(position: safePosition, isPlayed: isPlayed, lastPlayedAt: lastPlayedAt)
             patchesDuringReload[id] = patch
+        }
+        if let persistedIndex = persistedItems.firstIndex(where: { $0.id == id }) {
+            let existing = persistedItems[persistedIndex]
+            let updated = existing.with(
+                position: safePosition,
+                isPlayed: isPlayed,
+                lastPlayedAt: lastPlayedAt
+            )
+            if updated != existing {
+                persistedItems[persistedIndex] = updated
+            }
         }
         guard let index = indexByID[id], items.indices.contains(index), items[index].id == id else { return }
         let existing = items[index]

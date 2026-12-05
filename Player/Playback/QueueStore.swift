@@ -39,22 +39,12 @@ final class QueueStore {
         return candidate
     }
 
-    private struct PlaybackPatch {
-        var position: Double?
-        var isPlayed: Bool?
-        var lastPlayedAt: Date?
-
-        mutating func merge(position: Double?, isPlayed: Bool?, lastPlayedAt: Date?) {
-            if let position { self.position = position }
-            if let isPlayed { self.isPlayed = isPlayed }
-            if let lastPlayedAt { self.lastPlayedAt = lastPlayedAt }
-        }
-    }
-
     private let dataActor: LibraryDataActor
     private var observerToken: (any NSObjectProtocol)?
-    private var reloadGeneration: UInt64 = 0
-    private var activeReloadCount = 0
+    private var inFlightReloadTask: Task<Void, Never>?
+    private var hasPendingReload = false
+    private var isReloading = false
+    private var mutationVersion: UInt64 = 0
     private var patchesDuringReload: [UUID: PlaybackPatch] = [:]
 
     init(dataActor: LibraryDataActor) {
@@ -77,23 +67,39 @@ final class QueueStore {
     }
 
     func reload() async {
-        reloadGeneration &+= 1
-        let generation = reloadGeneration
-        activeReloadCount += 1
-        if activeReloadCount == 1 {
-            patchesDuringReload.removeAll(keepingCapacity: true)
-        }
-        defer {
-            activeReloadCount -= 1
-            if activeReloadCount == 0 {
-                patchesDuringReload.removeAll(keepingCapacity: true)
-            }
+        hasPendingReload = true
+        if let existing = inFlightReloadTask {
+            await existing.value
+            return
         }
 
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.inFlightReloadTask = nil }
+            while self.hasPendingReload {
+                self.hasPendingReload = false
+                await self.performReloadPass()
+            }
+        }
+        inFlightReloadTask = task
+        await task.value
+    }
+
+    private func performReloadPass() async {
+        isReloading = true
+        patchesDuringReload.removeAll(keepingCapacity: true)
+        defer {
+            isReloading = false
+            patchesDuringReload.removeAll(keepingCapacity: true)
+        }
+
+        let versionAtStart = mutationVersion
         await beforeReload?()
-        guard generation == reloadGeneration else { return }
         guard var fetched = try? await dataActor.fetchQueueRecords() else { return }
-        guard generation == reloadGeneration else { return }
+        guard versionAtStart == mutationVersion else {
+            hasPendingReload = true
+            return
+        }
 
         if !patchesDuringReload.isEmpty {
             for index in fetched.indices {
@@ -124,7 +130,7 @@ final class QueueStore {
         lastPlayedAt: Date? = nil
     ) {
         let safePosition = position.map { $0.isFinite ? max(0, $0) : 0 }
-        if activeReloadCount > 0 {
+        if isReloading {
             var patch = patchesDuringReload[id] ?? PlaybackPatch()
             patch.merge(position: safePosition, isPlayed: isPlayed, lastPlayedAt: lastPlayedAt)
             patchesDuringReload[id] = patch
@@ -153,26 +159,26 @@ final class QueueStore {
     }
 
     func playNext(itemID: UUID) async {
-        reloadGeneration &+= 1
+        mutationVersion &+= 1
         try? await dataActor.playNext(itemID: itemID)
         await reload()
     }
 
     func playLast(itemID: UUID) async {
-        reloadGeneration &+= 1
+        mutationVersion &+= 1
         try? await dataActor.playLast(itemID: itemID)
         await reload()
     }
 
     func remove(entryID: UUID) async {
-        reloadGeneration &+= 1
+        mutationVersion &+= 1
         entries.removeAll { $0.entryID == entryID }
         try? await dataActor.removeQueueEntry(entryID: entryID)
         await reload()
     }
 
     func reorder(entryIDs: [UUID]) async {
-        reloadGeneration &+= 1
+        mutationVersion &+= 1
         let byID = Dictionary(uniqueKeysWithValues: entries.map { ($0.entryID, $0) })
         entries = entryIDs.enumerated().compactMap { idx, id in
             guard let existing = byID[id] else { return nil }
@@ -196,14 +202,14 @@ final class QueueStore {
     }
 
     func clear() async {
-        reloadGeneration &+= 1
+        mutationVersion &+= 1
         entries.removeAll()
         try? await dataActor.clearQueue()
         await reload()
     }
 
     func popNext() async -> MediaItemRecord? {
-        reloadGeneration &+= 1
+        mutationVersion &+= 1
         let next = try? await dataActor.popNextQueueItem()
         await reload()
         return next

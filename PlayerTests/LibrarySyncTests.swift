@@ -60,8 +60,7 @@ struct LibrarySyncTests {
             isVideo: false,
             duration: 10_000,
             position: 4_460,
-            isPlayed: false,
-            importState: .ready
+            isPlayed: false
         )
         container.mainContext.insert(existing)
         let queueEntry = QueueEntry(item: existing, sortIndex: 0)
@@ -120,8 +119,7 @@ struct LibrarySyncTests {
             isVideo: true,
             duration: 900,
             position: 200,
-            artworkFile: "cover.jpg",
-            importState: .ready
+            artworkFile: "cover.jpg"
         )
         container.mainContext.insert(gone)
         container.mainContext.insert(QueueEntry(item: gone, sortIndex: 0))
@@ -198,8 +196,7 @@ struct LibrarySyncTests {
             format: "MP3",
             isVideo: false,
             duration: 180,
-            position: 90,
-            importState: .ready
+            position: 90
         )
         container.mainContext.insert(existing)
         try container.mainContext.save()
@@ -218,23 +215,11 @@ struct LibrarySyncTests {
     }
 
     @Test
-    func purgesOrphanedPlaceholdersAndCleansBadIncomingFiles() async throws {
+    func cleansBadIncomingFilesDuringSync() async throws {
         let container = try Persistence.makeModelContainer(inMemory: true)
         let fileStore = FakeFileStore()
         let inspector = FakeMediaInspector()
         let clock = FakeClock()
-
-        // Simulate a stale placeholder left over from a crash mid-import.
-        let orphan = MediaItem(
-            relativePath: "",
-            fingerprint: "",
-            title: "Crashed Import",
-            format: "MP4",
-            isVideo: true,
-            importState: .importing(0.4)
-        )
-        container.mainContext.insert(orphan)
-        try container.mainContext.save()
 
         let badExt = URL(fileURLWithPath: "/fake/AppGroup/Incoming/bad.mkv")
         let corruptMP4 = URL(fileURLWithPath: "/fake/AppGroup/Incoming/corrupt.mp4")
@@ -306,7 +291,7 @@ struct LibrarySyncTests {
         #expect(listed == ["Sub/Nested/ep1.m4a", "root.mp3"])
 
         #expect(LibrarySyncResult.empty.hasChanges == false)
-        #expect(LibrarySyncResult(addedIDs: [], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], purgedOrphans: true, failures: []).hasChanges == true)
+        #expect(LibrarySyncResult(addedIDs: [UUID()], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], failures: []).hasChanges == true)
         #expect(LibrarySyncResult(addedIDs: [UUID()], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], failures: []).hasChanges == true)
         #expect(LibrarySyncResult(addedIDs: [], incomingAddedIDs: [], renamedIDs: [], removedIDs: [], failures: [ImportFailure(filename: "x.mkv", reason: .unsupportedFormat("MKV"))]).hasChanges == false)
     }

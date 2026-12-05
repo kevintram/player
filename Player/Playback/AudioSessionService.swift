@@ -1,4 +1,5 @@
 import AVFoundation
+import Dispatch
 import Foundation
 import os
 
@@ -7,54 +8,39 @@ protocol AudioSessionBackend: Sendable {
     func activate() async -> Bool
 }
 
-private final class SystemAudioSessionBackend: AudioSessionBackend {
+/// Runs synchronous `AVAudioSession` XPC calls on a dedicated serial queue so they never block
+/// the main thread or Swift's cooperative thread pool.
+private actor SystemAudioSessionBackend: AudioSessionBackend {
     private static let logger = Logger(subsystem: "com.kevintram.player", category: "AudioSession")
-    private let queue = DispatchQueue(
-        label: "com.kevintram.player.audiosession",
-        qos: .userInitiated
-    )
+    private let executor = DispatchSerialQueue(label: "com.kevintram.player.audiosession", qos: .userInitiated)
+
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+        executor.asUnownedSerialExecutor()
+    }
 
     func setCategory(isVideo: Bool) async -> Bool {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                let session = AVAudioSession.sharedInstance()
-                do {
-                    if isVideo {
-                        // Video requires `.default` policy; `.longFormAudio` disables AVPictureInPictureController.
-                        try session.setCategory(.playback, mode: .moviePlayback, policy: .default, options: [])
-                    } else {
-                        try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-                    }
-                    continuation.resume(returning: true)
-                } catch {
-                    Self.logger.error("Failed to set AVAudioSession category (isVideo=\(isVideo)): \(error.localizedDescription, privacy: .public)")
-                    continuation.resume(returning: false)
-                }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            if isVideo {
+                // Video requires `.default` policy; `.longFormAudio` disables AVPictureInPictureController.
+                try session.setCategory(.playback, mode: .moviePlayback, policy: .default, options: [])
+            } else {
+                try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
             }
+            return true
+        } catch {
+            Self.logger.error("Failed to set AVAudioSession category (isVideo=\(isVideo)): \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 
     func activate() async -> Bool {
-        if #available(iOS 27.0, *) {
-            return await withCheckedContinuation { continuation in
-                AVAudioSession.sharedInstance().activate(options: []) { activated, error in
-                    if let error {
-                        Self.logger.error("Failed to activate AVAudioSession: \(error.localizedDescription, privacy: .public)")
-                    }
-                    continuation.resume(returning: activated)
-                }
-            }
-        }
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                do {
-                    try AVAudioSession.sharedInstance().setActive(true)
-                    continuation.resume(returning: true)
-                } catch {
-                    Self.logger.error("Failed to activate AVAudioSession: \(error.localizedDescription, privacy: .public)")
-                    continuation.resume(returning: false)
-                }
-            }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            return true
+        } catch {
+            Self.logger.error("Failed to activate AVAudioSession: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 }
@@ -65,27 +51,15 @@ protocol AudioSessionManaging: AnyObject {
     var onShouldResume: (@MainActor () -> Void)? { get set }
     var isCurrentlyPlaying: (@MainActor () -> Bool)? { get set }
 
-    func configureForMedia(isVideo: Bool)
-    func activateForPlayback(isVideo: Bool, completion: (@MainActor (Bool) -> Void)?)
+    func configureForMedia(isVideo: Bool) async
+    func activateForPlayback(isVideo: Bool) async -> Bool
     func handleInterruption(type: AVAudioSession.InterruptionType, options: AVAudioSession.InterruptionOptions)
     func handleRouteChange(reason: AVAudioSession.RouteChangeReason)
     func handleMediaServicesReset()
 }
 
-extension AudioSessionManaging {
-    func activateForPlayback(isVideo: Bool) {
-        activateForPlayback(isVideo: isVideo, completion: nil)
-    }
-}
-
 @MainActor
 final class AudioSessionService: AudioSessionManaging {
-    private struct PendingActivation {
-        let generation: UInt64
-        let isVideo: Bool
-        var completions: [@MainActor (Bool) -> Void]
-    }
-
     var onShouldPause: (@MainActor () -> Void)?
     var onShouldResume: (@MainActor () -> Void)?
     var isCurrentlyPlaying: (@MainActor () -> Bool)?
@@ -99,8 +73,10 @@ final class AudioSessionService: AudioSessionManaging {
     private var desiredIsVideo: Bool?
     private var isSessionActive = false
     private var activationGeneration: UInt64 = 0
-    private var pendingOperation: Task<Void, Never>?
-    private var pendingActivation: PendingActivation?
+    private var lastOperation: Task<Void, Never>?
+    private var lastOperationID: UInt64 = 0
+    private var inFlightActivation: (generation: UInt64, isVideo: Bool, task: Task<Bool, Never>)?
+    private var resetTask: Task<Void, Never>?
 
     init(
         observeSystemNotifications: Bool = true,
@@ -113,6 +89,8 @@ final class AudioSessionService: AudioSessionManaging {
     }
 
     isolated deinit {
+        inFlightActivation?.task.cancel()
+        resetTask?.cancel()
         if let interruptionObserver {
             NotificationCenter.default.removeObserver(interruptionObserver)
         }
@@ -124,102 +102,87 @@ final class AudioSessionService: AudioSessionManaging {
         }
     }
 
-    func configureForMedia(isVideo: Bool) {
-        if desiredIsVideo == isVideo && lastConfiguredIsVideo == isVideo && pendingOperation == nil {
+    func configureForMedia(isVideo: Bool) async {
+        desiredIsVideo = isVideo
+        if lastConfiguredIsVideo == isVideo && lastOperation == nil {
             return
         }
-        desiredIsVideo = isVideo
-        enqueueOperation { [weak self] in
+        let previous = lastOperation
+        lastOperationID &+= 1
+        let opID = lastOperationID
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            await previous?.value
             guard let self else { return }
-            guard self.desiredIsVideo == isVideo else { return }
-            if self.lastConfiguredIsVideo != isVideo {
-                let succeeded = await self.backend.setCategory(isVideo: isVideo)
-                if succeeded, self.desiredIsVideo == isVideo {
-                    self.lastConfiguredIsVideo = isVideo
+            defer {
+                if self.lastOperationID == opID {
+                    self.lastOperation = nil
                 }
             }
+            guard self.desiredIsVideo == isVideo, self.lastConfiguredIsVideo != isVideo else { return }
+            let succeeded = await self.backend.setCategory(isVideo: isVideo)
+            if succeeded, self.desiredIsVideo == isVideo {
+                self.lastConfiguredIsVideo = isVideo
+            }
         }
+        lastOperation = task
+        await task.value
     }
 
-    func activateForPlayback(isVideo: Bool, completion: (@MainActor (Bool) -> Void)?) {
+    func activateForPlayback(isVideo: Bool) async -> Bool {
         desiredIsVideo = isVideo
 
-        if isSessionActive && lastConfiguredIsVideo == isVideo && pendingOperation == nil {
-            completion?(true)
-            return
+        if isSessionActive && lastConfiguredIsVideo == isVideo && lastOperation == nil && inFlightActivation == nil {
+            return true
         }
 
-        if var inFlight = pendingActivation,
-           inFlight.generation == activationGeneration,
-           inFlight.isVideo == isVideo {
-            if let completion {
-                inFlight.completions.append(completion)
-                pendingActivation = inFlight
-            }
-            return
+        if let existing = inFlightActivation,
+           existing.generation == activationGeneration,
+           existing.isVideo == isVideo {
+            return await existing.task.value
         }
 
-        // Supersede any stale pending activation for a different category/generation.
-        if let stale = pendingActivation {
-            pendingActivation = nil
-            for callback in stale.completions {
-                callback(false)
-            }
-        }
-
+        inFlightActivation?.task.cancel()
         activationGeneration &+= 1
         let generation = activationGeneration
-        var callbacks: [@MainActor (Bool) -> Void] = []
-        if let completion {
-            callbacks.append(completion)
-        }
-        pendingActivation = PendingActivation(
-            generation: generation,
-            isVideo: isVideo,
-            completions: callbacks
-        )
+        let previous = lastOperation
+        lastOperationID &+= 1
+        let opID = lastOperationID
 
-        enqueueOperation { [weak self] in
-            guard let self else { return }
-            guard self.activationGeneration == generation else {
-                self.resolvePendingActivation(generation: generation, succeeded: false)
-                return
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return false }
+            defer {
+                if self.inFlightActivation?.generation == generation {
+                    self.inFlightActivation = nil
+                }
+                if self.lastOperationID == opID {
+                    self.lastOperation = nil
+                }
             }
+
+            guard self.activationGeneration == generation, !Task.isCancelled else { return false }
 
             if self.lastConfiguredIsVideo != isVideo {
                 let categoryOK = await self.backend.setCategory(isVideo: isVideo)
-                guard self.activationGeneration == generation else {
-                    self.resolvePendingActivation(generation: generation, succeeded: false)
-                    return
-                }
+                guard self.activationGeneration == generation, !Task.isCancelled else { return false }
                 if categoryOK {
                     self.lastConfiguredIsVideo = isVideo
                 }
             }
 
             if self.isSessionActive {
-                self.resolvePendingActivation(generation: generation, succeeded: true)
-                return
+                return true
             }
 
             let activated = await self.backend.activate()
-            guard self.activationGeneration == generation else {
-                self.resolvePendingActivation(generation: generation, succeeded: false)
-                return
-            }
+            guard self.activationGeneration == generation, !Task.isCancelled else { return false }
             self.isSessionActive = activated
-            self.resolvePendingActivation(generation: generation, succeeded: activated)
+            return activated
         }
-    }
 
-    func flushPendingOperations() async {
-        while let pending = pendingOperation {
-            await pending.value
-            if pendingOperation == pending {
-                pendingOperation = nil
-                break
-            }
-        }
+        inFlightActivation = (generation: generation, isVideo: isVideo, task: task)
+        lastOperation = Task { _ = await task.value }
+        return await task.value
     }
 
     func handleInterruption(
@@ -257,46 +220,29 @@ final class AudioSessionService: AudioSessionManaging {
         let isVideo = desiredIsVideo ?? lastConfiguredIsVideo ?? false
         lastConfiguredIsVideo = nil
         desiredIsVideo = isVideo
-        if isCurrentlyPlaying?() == true {
-            activateForPlayback(isVideo: isVideo, completion: nil)
-        } else {
-            configureForMedia(isVideo: isVideo)
+        resetTask?.cancel()
+        let shouldActivate = isCurrentlyPlaying?() == true
+        resetTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if shouldActivate {
+                _ = await self.activateForPlayback(isVideo: isVideo)
+            } else {
+                await self.configureForMedia(isVideo: isVideo)
+            }
         }
+    }
+
+    func flushPendingOperations() async {
+        await lastOperation?.value
+        await inFlightActivation?.task.value
+        await resetTask?.value
     }
 
     private func invalidateActivationState() {
         activationGeneration &+= 1
         isSessionActive = false
-        if let pending = pendingActivation {
-            pendingActivation = nil
-            for callback in pending.completions {
-                callback(false)
-            }
-        }
-    }
-
-    private func resolvePendingActivation(generation: UInt64, succeeded: Bool) {
-        guard let pending = pendingActivation, pending.generation == generation else { return }
-        pendingActivation = nil
-        for callback in pending.completions {
-            callback(succeeded)
-        }
-    }
-
-    private func enqueueOperation(_ operation: @escaping @MainActor () async -> Void) {
-        let previous = pendingOperation
-        var createdTask: Task<Void, Never>?
-        let task = Task { @MainActor [weak self] in
-            if let previous {
-                await previous.value
-            }
-            await operation()
-            if let self, let createdTask, self.pendingOperation == createdTask {
-                self.pendingOperation = nil
-            }
-        }
-        createdTask = task
-        pendingOperation = task
+        inFlightActivation?.task.cancel()
+        inFlightActivation = nil
     }
 
     private func startObserving() {

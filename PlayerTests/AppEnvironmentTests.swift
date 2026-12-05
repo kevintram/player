@@ -33,8 +33,7 @@ struct AppEnvironmentTests {
             duration: 3600,
             position: 120,
             isPlayed: false,
-            dateAdded: env.clock.now(),
-            importState: .ready
+            dateAdded: env.clock.now()
         )
         env.modelContainer.mainContext.insert(item)
         let entry = QueueEntry(item: item, sortIndex: 0)
@@ -46,7 +45,6 @@ struct AppEnvironmentTests {
 
         #expect(fetchedItems.count == 1)
         #expect(fetchedItems.first?.title == "Part 2 — Trunk")
-        #expect(fetchedItems.first?.importState == .ready)
         #expect(fetchedQueue.count == 1)
         #expect(fetchedQueue.first?.item?.id == item.id)
 

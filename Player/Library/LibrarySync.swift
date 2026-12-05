@@ -6,7 +6,6 @@ struct LibrarySyncResult: Equatable, Sendable {
     let incomingAddedIDs: [UUID]
     let renamedIDs: [UUID]
     let removedIDs: [UUID]
-    let purgedOrphans: Bool
     let failures: [ImportFailure]
 
     init(
@@ -14,19 +13,17 @@ struct LibrarySyncResult: Equatable, Sendable {
         incomingAddedIDs: [UUID],
         renamedIDs: [UUID],
         removedIDs: [UUID],
-        purgedOrphans: Bool = false,
         failures: [ImportFailure]
     ) {
         self.addedIDs = addedIDs
         self.incomingAddedIDs = incomingAddedIDs
         self.renamedIDs = renamedIDs
         self.removedIDs = removedIDs
-        self.purgedOrphans = purgedOrphans
         self.failures = failures
     }
 
     var hasChanges: Bool {
-        purgedOrphans || !addedIDs.isEmpty || !renamedIDs.isEmpty || !removedIDs.isEmpty
+        !addedIDs.isEmpty || !renamedIDs.isEmpty || !removedIDs.isEmpty
     }
 
     static let empty = LibrarySyncResult(
@@ -34,7 +31,6 @@ struct LibrarySyncResult: Equatable, Sendable {
         incomingAddedIDs: [],
         renamedIDs: [],
         removedIDs: [],
-        purgedOrphans: false,
         failures: []
     )
 }
@@ -133,25 +129,47 @@ actor LibrarySync {
         onLibraryChanged()
     }
 
-    /// Runs a serialized sync. Overlapping callers coalesce cleanly onto the in-flight pass.
+    /// Runs a serialized sync. All overlapping callers coalesce onto the in-flight pass and wait until
+    /// any pending resync pass completes.
     func sync() async -> LibrarySyncResult {
+        hasPendingResync = true
         if let existing = inFlightTask {
-            hasPendingResync = true
-            let firstResult = await existing.value
-            if hasPendingResync {
-                hasPendingResync = false
-                return await sync()
-            }
-            return firstResult
+            return await existing.value
         }
 
         let task = Task {
-            let result = await self.performSyncPass()
-            self.clearInFlightTask()
-            return result
+            defer { self.clearInFlightTask() }
+            var aggregatedAdded: [UUID] = []
+            var aggregatedIncoming: [UUID] = []
+            var aggregatedRenamed: [UUID] = []
+            var aggregatedRemoved: [UUID] = []
+            var aggregatedFailures: [ImportFailure] = []
+
+            while self.consumePendingResync() {
+                let pass = await self.performSyncPass()
+                aggregatedAdded.append(contentsOf: pass.addedIDs)
+                aggregatedIncoming.append(contentsOf: pass.incomingAddedIDs)
+                aggregatedRenamed.append(contentsOf: pass.renamedIDs)
+                aggregatedRemoved.append(contentsOf: pass.removedIDs)
+                aggregatedFailures.append(contentsOf: pass.failures)
+            }
+
+            return LibrarySyncResult(
+                addedIDs: aggregatedAdded,
+                incomingAddedIDs: aggregatedIncoming,
+                renamedIDs: aggregatedRenamed,
+                removedIDs: aggregatedRemoved,
+                failures: aggregatedFailures
+            )
         }
         inFlightTask = task
         return await task.value
+    }
+
+    private func consumePendingResync() -> Bool {
+        guard hasPendingResync else { return false }
+        hasPendingResync = false
+        return true
     }
 
     private func clearInFlightTask() {
@@ -204,29 +222,17 @@ actor LibrarySync {
 
         let activeImports = await importService.activeSnapshot()
 
-        // 3. Purge stale .waiting/.importing rows left behind by a previous crash or force-quit.
-        var purgedOrphans = false
-        let orphanedPlaceholderIDs = existingSnapshots
-            .filter { $0.importState != .ready && !activeImports.itemIDs.contains($0.id) }
-            .map(\.id)
-        if !orphanedPlaceholderIDs.isEmpty {
-            if (try? await dataActor.deleteItems(ids: orphanedPlaceholderIDs)) != nil {
-                purgedOrphans = true
-            }
-        }
-
         let playableDiskPaths = allDiskPaths.filter {
             SupportedMediaFormat(url: fileStore.mediaURL(forRelativePath: $0)) != nil
         }
         let diskPathSet = Set(playableDiskPaths)
 
-        let readySnapshots = existingSnapshots.filter { $0.importState == .ready }
         var knownRelativePaths = activeImports.relativePaths
         var presentFingerprints = activeImports.fingerprints
         var missingByFingerprint: [String: [MediaItemSyncSnapshot]] = [:]
         var missingSnapshots: [MediaItemSyncSnapshot] = []
 
-        for snapshot in readySnapshots {
+        for snapshot in existingSnapshots {
             if diskPathSet.contains(snapshot.relativePath) {
                 knownRelativePaths.insert(snapshot.relativePath)
                 if !snapshot.fingerprint.isEmpty {
@@ -252,10 +258,6 @@ actor LibrarySync {
         hasUnnotifiedChanges = false
         trailingNotifyTask?.cancel()
         trailingNotifyTask = nil
-
-        if purgedOrphans {
-            scheduleThrottledNotify()
-        }
 
         for (index, relativePath) in untrackedPaths.enumerated() {
             let fileURL = fileStore.mediaURL(forRelativePath: relativePath)
@@ -359,7 +361,6 @@ actor LibrarySync {
             incomingAddedIDs: incomingAddedIDs,
             renamedIDs: renamedIDs,
             removedIDs: removedIDs,
-            purgedOrphans: purgedOrphans,
             failures: failures
         )
     }

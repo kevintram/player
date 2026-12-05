@@ -21,6 +21,8 @@ final class AppEnvironment {
     let playbackController: PlaybackController
     let importService: ImportService
     let librarySync: LibrarySync
+    private let placeholderContinuation: AsyncStream<ImportPlaceholderEvent>.Continuation
+    private var placeholderConsumerTask: Task<Void, Never>?
 
     init(
         modelContainer: ModelContainer,
@@ -80,14 +82,13 @@ final class AppEnvironment {
         resolvedNowPlaying.bind(to: playbackController)
 
         playbackController.onItemLoaded = { [weak resolvedAudioSession] isVideo in
-            resolvedAudioSession?.configureForMedia(isVideo: isVideo)
-        }
-        playbackController.onBeforePlay = { [weak resolvedAudioSession] isVideo, completion in
-            guard let resolvedAudioSession else {
-                completion(true)
-                return
+            Task { @MainActor [weak resolvedAudioSession] in
+                await resolvedAudioSession?.configureForMedia(isVideo: isVideo)
             }
-            resolvedAudioSession.activateForPlayback(isVideo: isVideo, completion: completion)
+        }
+        playbackController.onBeforePlay = { [weak resolvedAudioSession] isVideo in
+            guard let resolvedAudioSession else { return true }
+            return await resolvedAudioSession.activateForPlayback(isVideo: isVideo)
         }
         playbackController.onPlaybackStateChanged = { [weak playbackController, weak resolvedNowPlaying] in
             guard let playbackController else { return }
@@ -135,20 +136,17 @@ final class AppEnvironment {
             }
         }
 
+        let (placeholderStream, placeholderContinuation) = AsyncStream<ImportPlaceholderEvent>.makeStream()
+        self.placeholderContinuation = placeholderContinuation
+
         let importService = ImportService(
             dataActor: sharedDataActor,
             fileStore: fileStore,
             mediaInspector: mediaInspector,
             clock: clock,
             onLibraryChanged: notifyChange,
-            onImportProgress: { [weak libraryStore] id, progress in
-                Task(priority: .userInitiated) { @MainActor [weak libraryStore] in
-                    if let progress {
-                        libraryStore?.applyTransientImportProgress(id: id, progress: progress)
-                    } else {
-                        libraryStore?.clearTransientImportProgress(id: id)
-                    }
-                }
+            onPlaceholderEvent: { event in
+                placeholderContinuation.yield(event)
             }
         )
         self.importService = importService
@@ -159,6 +157,16 @@ final class AppEnvironment {
             clock: clock,
             onLibraryChanged: notifyChange
         )
+        self.placeholderConsumerTask = Task(priority: .userInitiated) { @MainActor [weak libraryStore] in
+            for await event in placeholderStream {
+                libraryStore?.applyPlaceholderEvent(event)
+            }
+        }
+    }
+
+    isolated deinit {
+        placeholderContinuation.finish()
+        placeholderConsumerTask?.cancel()
     }
 
     static func live() throws -> AppEnvironment {

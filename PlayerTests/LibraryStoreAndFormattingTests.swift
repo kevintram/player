@@ -9,8 +9,8 @@ private final class ImmediateAudioSession: AudioSessionManaging {
     var onShouldPause: (@MainActor () -> Void)?
     var onShouldResume: (@MainActor () -> Void)?
     var isCurrentlyPlaying: (@MainActor () -> Bool)?
-    func configureForMedia(isVideo: Bool) {}
-    func activateForPlayback(isVideo: Bool, completion: (@MainActor (Bool) -> Void)?) { completion?(true) }
+    func configureForMedia(isVideo: Bool) async {}
+    func activateForPlayback(isVideo: Bool) async -> Bool { true }
     func handleInterruption(type: AVAudioSession.InterruptionType, options: AVAudioSession.InterruptionOptions) {}
     func handleRouteChange(reason: AVAudioSession.RouteChangeReason) {}
     func handleMediaServicesReset() {}
@@ -199,37 +199,35 @@ struct LibraryStoreAndFormattingTests {
         let ranOnMain = await dataActor.isExecutingOnMainThreadForTesting()
         #expect(!ranOnMain)
 
-        // Batch insert >200 placeholders to exercise chunked delete boundary (chunkSize == 200).
+        // Insert >200 ready items to exercise chunked delete boundary (chunkSize == 200).
         let count = 250
         let now = Date(timeIntervalSince1970: 1_000)
-        var seeds: [PlaceholderSeed] = []
+        var ids: [UUID] = []
         for idx in 0..<count {
-            seeds.append(
-                PlaceholderSeed(
-                    id: UUID(),
-                    relativePath: "file-\(idx).mp3",
-                    fingerprint: "fp-batch-\(idx)",
-                    title: "Batch \(idx)",
-                    format: "MP3",
-                    isVideo: false,
-                    dateAdded: now.addingTimeInterval(Double(idx)),
-                    importState: idx == 0 ? .ready : .waiting
-                )
+            let id = UUID()
+            ids.append(id)
+            try await dataActor.insertReadyItem(
+                id: id,
+                relativePath: "file-\(idx).mp3",
+                fingerprint: "fp-batch-\(idx)",
+                title: "Batch \(idx)",
+                format: "MP3",
+                isVideo: false,
+                duration: 60,
+                artworkFile: nil,
+                dateAdded: now.addingTimeInterval(Double(idx))
             )
         }
-        try await dataActor.insertPlaceholders(seeds)
 
         let all = try await dataActor.fetchAllLibraryRecords()
         #expect(all.count == count)
 
-        // Only .ready items match containsReadyFingerprint; .waiting and empty strings do not.
         #expect(try await dataActor.containsReadyFingerprint("fp-batch-0") == true)
-        #expect(try await dataActor.containsReadyFingerprint("fp-batch-1") == false)
         #expect(try await dataActor.containsReadyFingerprint("") == false)
         #expect(try await dataActor.containsReadyFingerprint("nonexistent") == false)
 
         // Chunked delete removes all 250 rows in a single transaction.
-        try await dataActor.deleteItems(ids: seeds.map(\.id))
+        try await dataActor.deleteItems(ids: ids)
         #expect(try await dataActor.fetchAllLibraryRecords().isEmpty)
     }
 
@@ -318,8 +316,7 @@ struct LibraryStoreAndFormattingTests {
             position: 0,
             isPlayed: false,
             artworkFile: nil,
-            dateAdded: Date(),
-            importState: .ready
+            dateAdded: Date()
         )
         let audioTrack = MediaItemRecord(
             id: UUID(),
@@ -332,8 +329,7 @@ struct LibraryStoreAndFormattingTests {
             position: 0,
             isPlayed: false,
             artworkFile: nil,
-            dateAdded: Date(),
-            importState: .ready
+            dateAdded: Date()
         )
 
         env.playbackController.load(videoTrack, autoplay: false, savePrevious: false)
@@ -474,12 +470,12 @@ struct LibraryStoreAndFormattingTests {
         }
         #expect(loader.cachedImage(for: "cover.jpg", bucket: .thumbnail) != nil)
 
-        // Prefetch + immediate cancel followed by settle must never poison missingFilenames.
+        // Prefetch + immediate cancel followed by settle must still allow subsequent loads.
         loader.evict(filename: "cover.jpg")
         loader.prefetch(filenames: ["cover.jpg"], bucket: .thumbnail)
         loader.cancelPrefetch(filenames: ["cover.jpg"], bucket: .thumbnail)
         try await Task.sleep(for: .milliseconds(30))
-        #expect(!loader.isKnownMissing(filename: "cover.jpg"))
+        #expect(loader.cachedImage(for: "cover.jpg", bucket: .thumbnail) == nil)
 
         // Prefetch promoted by loadImage survives cancelPrefetch and returns the decoded image.
         loader.prefetch(filenames: ["cover.jpg"], bucket: .thumbnail)
@@ -573,7 +569,7 @@ struct LibraryStoreAndFormattingTests {
     }
 
     @Test
-    func playerTransportButtonsPreserveAccessibilityAnimatePlayPauseSkipAndResetCleanly() throws {
+    func playerTransportButtonsPreserveAccessibilityAnimatePlayPauseSkipAndResetCleanly() async throws {
         let container = try Persistence.makeModelContainer(inMemory: true)
         let suiteName = "com.kevintram.player.transport.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -599,8 +595,7 @@ struct LibraryStoreAndFormattingTests {
             position: 100,
             isPlayed: false,
             artworkFile: nil,
-            dateAdded: Date(),
-            importState: .ready
+            dateAdded: Date()
         )
         env.playbackController.load(track, autoplay: false, savePrevious: false)
 
@@ -633,6 +628,9 @@ struct LibraryStoreAndFormattingTests {
         #expect(vc.playPauseButton.playPauseImagesLoadedForTesting)
         #expect(!vc.playPauseButton.isShowingPauseForTesting)
         env.playbackController.play()
+        for _ in 0..<20 where !env.playbackController.isPlaying {
+            await Task.yield()
+        }
         vc.updateProperties()
         #expect(vc.playPauseButton.accessibilityLabel == "Pause")
         #expect(vc.playPauseButton.isShowingPauseForTesting)

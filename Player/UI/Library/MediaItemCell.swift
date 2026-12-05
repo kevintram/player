@@ -27,6 +27,7 @@ final class MediaItemCell: UICollectionViewListCell, PlayingBarsHosting {
     override func prepareForReuse() {
         super.prepareForReuse()
         artworkView.resetForReuse()
+        playPill.resetForReuse()
         titleLabel.text = nil
         subtitleLabel.text = nil
         formatLabel.text = nil
@@ -182,12 +183,6 @@ final class MediaItemCell: UICollectionViewListCell, PlayingBarsHosting {
             titleLabel.textColor = ThemeColors.secondaryInk
             progressTrack.isHidden = true
             accessibilityValue = "Waiting to import"
-
-        case .failed:
-            artworkView.alpha = 0.5
-            titleLabel.textColor = ThemeColors.secondaryInk
-            progressTrack.isHidden = true
-            accessibilityValue = "Import failed"
 
         case .ready:
             artworkView.alpha = item.isPlayed ? 0.78 : 1.0
