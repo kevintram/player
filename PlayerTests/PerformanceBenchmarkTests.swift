@@ -276,6 +276,61 @@ final class PerformanceBenchmarkTests: XCTestCase {
         print(String(format: "[BENCH] PlayerScrub480Ticks: %.2f ms total (%.3f ms/tick)", scrubElapsed.milliseconds, scrubElapsed.milliseconds / Double(scrubTicks)))
     }
 
+    func testPlayerOpenDefersRoutePickerAndStaysFast() throws {
+        let container = try Persistence.makeModelContainer(inMemory: true)
+        let (env, suiteName) = try makeIsolatedEnvironment(container: container)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        let track = MediaItemRecord(
+            id: UUID(),
+            relativePath: "sample.m4a",
+            fingerprint: "fp-sample-open",
+            title: "Sample Audio Episode",
+            format: "M4A",
+            isVideo: false,
+            duration: 1800,
+            position: 60,
+            isPlayed: false,
+            artworkFile: nil,
+            dateAdded: Date()
+        )
+        env.playbackController.load(track, autoplay: false, savePrevious: false)
+
+        // Structural regression guard: AVRoutePickerView must not be constructed on init/viewDidLoad/viewWillAppear,
+        // and must be installed once viewDidAppear fires after the presentation transition finishes.
+        let vc = PlayerViewController(environment: env)
+        XCTAssertNil(vc.toolbarView.routePickerView, "AVRoutePickerView must not be created eagerly in init")
+        vc.loadViewIfNeeded()
+        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        vc.beginAppearanceTransition(true, animated: false)
+        vc.updateProperties()
+        vc.view.layoutIfNeeded()
+        XCTAssertNil(vc.toolbarView.routePickerView, "AVRoutePickerView must stay deferred until viewDidAppear")
+
+        vc.endAppearanceTransition()
+        let picker = try XCTUnwrap(vc.toolbarView.routePickerView, "AVRoutePickerView must be installed in viewDidAppear")
+        XCTAssertTrue(picker.isDescendant(of: vc.toolbarView.airPlayContainer))
+        XCTAssertFalse(picker.prioritizesVideoDevices)
+
+        // Latency guard: cold presentation setup (init -> viewDidLoad -> viewWillAppear -> layout) stays fast.
+        let iterations = 5
+        let perfClock = ContinuousClock()
+        let elapsed = perfClock.measure {
+            for _ in 0..<iterations {
+                let candidate = PlayerViewController(environment: env)
+                candidate.loadViewIfNeeded()
+                candidate.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+                candidate.beginAppearanceTransition(true, animated: false)
+                candidate.updateProperties()
+                candidate.view.layoutIfNeeded()
+                XCTAssertNil(candidate.toolbarView.routePickerView)
+            }
+        }
+        let averageMs = elapsed.milliseconds / Double(iterations)
+        print(String(format: "[BENCH] PlayerOpenCriticalPath: %.2f ms/open (%d opens)", averageMs, iterations))
+        XCTAssertLessThan(averageMs, 50.0, "Player open critical path regressed: \(averageMs) ms/open")
+    }
+
     func testBenchmark_PlaybackProgressPersistenceStorm1000Items() async throws {
         let (container, ids, tempDir) = try makeDiskStoreContainer()
         defer { try? FileManager.default.removeItem(at: tempDir) }
